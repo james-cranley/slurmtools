@@ -72,7 +72,7 @@ def main() -> int:
     for j in js:
         counts[j["state"]] = counts.get(j["state"], 0) + 1
     failed = [j for j in js if j["state"] != "COMPLETED"]
-    ledger("final", states=counts,
+    ledger("final", name=js[0]["name"], states=counts, usage=st.usage(js),
            failed_tasks=[j["task"] or j["jobid"] for j in failed])
     if not failed:
         log("SUCCESS")

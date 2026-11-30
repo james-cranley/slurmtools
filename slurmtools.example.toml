@@ -19,3 +19,6 @@
 
 # Record submissions, outcomes and retries in jobs.jsonl
 # ledger = true
+
+# slurmer --fit requests this × the worst earlier run (wall time and memory)
+# headroom = 1.5

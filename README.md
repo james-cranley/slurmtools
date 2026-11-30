@@ -37,6 +37,7 @@ Settings come from, highest priority first: command-line flags, then `~/.config/
 | `watcher_partition` | | `auto` (chosen by `qjump`) | Where `tenacity` watcher jobs run |
 | `watcher_account` | | the job's account, `-GPU` → `-CPU` | Account for watcher jobs |
 | `ledger` | | `true` | Write `jobs.jsonl` |
+| `headroom` | | `1.5` | `slurmer --fit` requests this × the worst earlier run |
 
 Set `SLURMTOOLS_CONFIG` to read the settings file from elsewhere.
 
@@ -84,6 +85,8 @@ Generates SLURM batch scripts from a plain text file of commands, one per line. 
 * `--quiet`: prints only the script's path.
 * `--check`: checks the partition exists (and has GPUs for GPU jobs), you have an association with the account on that partition, `-t` is within the partition/QOS limit (e.g. 36 h on SL2, 12 h on SL3), the conda env exists and the logs directory is writable. On its own it writes nothing.
 * `--submit`: checks, writes, submits with a `tenacity` retry watcher (`--no-retry` to skip it) and prints only the job ID on stdout.
+
+**Sizing from history**: if `./jobs.jsonl` has completed earlier runs with the same job name (`-J`), `slurmer` prints their worst wall time and peak memory, and a suggested `-t` / `--mem`: the worst run × `headroom` (1.5 by default), at least 10 minutes and 1G. For serial jobs, time is scaled by the number of commands. `--fit` applies the suggestion (memory only for CPU jobs); with no history it keeps your `-t` / `--mem`. Requesting close to what jobs need lets SLURM's backfill start them sooner and avoids paying for unused cores; if an estimate is too tight, `tenacity` retries with more.
 
 **Arguments of note**
 
@@ -199,8 +202,8 @@ To just see the stripped script without running it: `grep -v -e '^#SBATCH' -e '^
 
 | `event` | Written by | Contents |
 |---|---|---|
-| `submit` | `slurmer --submit`, `sbatcher` | job and watcher IDs, script, working and log directories, resources, git commit (and whether the tree was dirty), commands file and `slurmer` settings |
-| `final` | `tenacity` | the job's final state counts and failed tasks |
+| `submit` | `slurmer --submit`, `sbatcher` | job name, job and watcher IDs, script, working and log directories, resources, git commit (and whether the tree was dirty), commands file, number of commands, mode and `slurmer` settings |
+| `final` | `tenacity` | the job's final state counts, failed tasks and usage (worst wall time and peak memory of completed tasks) |
 | `retry` | `tenacity` | new job ID, the job it retries, why (e.g. `TIMEOUT: time 00:02:00 → 00:05:00`), its watcher |
 | `gave_up` | `tenacity` | why retrying stopped (cap reached, sbatch failed) |
 

@@ -39,6 +39,7 @@ DEFAULTS = {
     "watcher_partition": "auto",  # tenacity watcher jobs: "auto" = ask qjump
     "watcher_account": None,  # None → the job's account, with -GPU → -CPU
     "ledger": True,  # write jobs.jsonl
+    "headroom": 1.5,  # slurmer --fit: request this × the worst earlier run
 }
 ENV_VARS = {"account_base": "SLURMER_ACCOUNT_BASE", "email": "MY_CAM_EMAIL"}
 _config = None
@@ -518,13 +519,68 @@ def submit_job(script, watch=True, retry_args=(), record=None):
         except RuntimeError as e:
             warn(f"job {jobid} submitted, but its tenacity watcher was not: {e}")
     ledger_append({
-        "event": "submit", "jobid": jobid, "watcher_jobid": watcher,
+        "event": "submit", "jobid": jobid, "name": info["job_name"], "watcher_jobid": watcher,
         "script": script, "workdir": workdir, "logdir": logdir,
         "resources": {k: info[k] for k in ("partition", "account", "cpus", "time",
                                            "mem", "gres", "array")},
         "git": git_info(workdir), **(record or {}),
     }, ledger)
     return jobid, watcher, ledger
+
+
+# ───────────────────────── resource history ─────────────────────────
+def usage(js) -> dict:
+    """Worst run time and peak memory over the COMPLETED tasks in *js*."""
+    done = [j for j in js if j["state"] == "COMPLETED" and j["elapsed_min"] is not None]
+    if not done:
+        return {}
+    return {"elapsed_min": round(max(j["elapsed_min"] for j in done), 2),
+            "max_rss_mb": round(max(j["max_rss_mb"] or 0 for j in done), 1),
+            "cpus": max(j["cpus"] for j in done), "completed_tasks": len(done)}
+
+
+def history(name, ledger, max_jobs=10) -> list:
+    """Completed earlier runs of job *name* in *ledger* (retries count as the
+    job they retry), one dict per run/task, from sacct. [] if none."""
+    recs = ledger_read(ledger)
+    roots = [r for r in recs if r.get("event") == "submit" and r.get("name") == name][-max_jobs:]
+    origin = {r["jobid"]: r for r in roots}
+    for r in recs:  # chronological, so chains of retries resolve in order
+        if r.get("event") == "retry" and r.get("retry_of") in origin:
+            origin[r["jobid"]] = origin[r["retry_of"]]
+    if not origin:
+        return []
+    try:
+        js = jobs(list(origin))
+    except RuntimeError:
+        return []
+    return [{"elapsed_min": j["elapsed_min"], "max_rss_mb": j["max_rss_mb"] or 0,
+             "n_commands": origin[j["master"]].get("n_commands"),
+             "mode": origin[j["master"]].get("mode")}
+            for j in js if j["state"] == "COMPLETED" and j["elapsed_min"] is not None
+            and j["master"] in origin]
+
+
+def suggest(runs, n_commands=None, mode=None) -> dict:
+    """Wall time and memory to request, from earlier runs plus headroom.
+    Serial jobs' time is scaled by the number of commands."""
+    h = float(config()["headroom"])
+    if mode == "serial" and n_commands and all(
+            r["n_commands"] and r["mode"] == "serial" for r in runs):
+        t = max(r["elapsed_min"] / r["n_commands"] for r in runs) * n_commands
+    else:
+        t = max(r["elapsed_min"] for r in runs)
+    minutes = max(10, math.ceil(t * h / 5) * 5)  # ≥ 10 min, in 5-min steps
+    mem = max(1024, math.ceil(max(r["max_rss_mb"] for r in runs) * h / 256) * 256)
+    return {"minutes": minutes, "mem_mb": mem, "runs": len(runs),
+            "worst_elapsed_min": max(r["elapsed_min"] for r in runs),
+            "worst_rss_mb": max(r["max_rss_mb"] for r in runs)}
+
+
+def fmt_mem_request(mb) -> str:
+    """MB → a --mem value (G if whole gigabytes)."""
+    mb = int(mb)
+    return f"{mb // 1024}G" if mb % 1024 == 0 else f"{mb}M"
 
 
 # ───────────────────────── status report ─────────────────────────
@@ -596,7 +652,7 @@ def _hints(js) -> list:
     lim = max(j["limit_min"] or 0 for j in done)
     if lim >= 60 and el < 0.25 * lim:
         out.append(f"hint: longest run used {fmt_minutes(el)} of a {fmt_minutes(lim)} "
-                   "limit; a shorter -t may start sooner")
+                   "limit; a shorter -t may start sooner (slurmer --fit sets it from history)")
     rss = max((j["max_rss_mb"] or 0) for j in done)
     req = max((j["req_mem_mb"] or 0) for j in done)
     if req >= 4096 and rss and rss < 0.25 * req:

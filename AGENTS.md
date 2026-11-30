@@ -24,6 +24,10 @@ Tools for submitting and monitoring SLURM jobs on CSD3 with minimal output. All 
 
 - Never run heavy work on the login node; submit it.
 - Use `--check` before `--submit`; fix reported errors rather than retrying blindly.
+- Size jobs from evidence: reuse the same `-J` name for reruns of the same job, and add `--fit`
+  to set `-t` / `--mem` from earlier completed runs in `./jobs.jsonl` (worst run × 1.5). Without
+  history, estimate generously for one long command (a timeout loses the whole run) and tightly
+  for many short commands (retries resume where they stopped).
 - Don't loop over `squeue`/`sacct`; use `slurmwait`.
 - `-c` is required for CPU jobs; `-g N` makes a GPU job. Account, e-mail and partitions come from `~/.config/slurmtools.toml`; pass `-A`/`-p` only to override.
 - Retries only happen for TIMEOUT and OUT_OF_MEMORY; a FAILED job needs its error fixed.

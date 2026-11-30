@@ -18,6 +18,7 @@
 #     --quiet     : print only the script's path
 #     --check     : validate partition/account/time/conda env; write nothing
 #     --submit    : check, write, submit with a tenacity retry watcher; print the job ID
+#     --fit       : set -t / --mem from earlier runs of this job name (./jobs.jsonl)
 #
 #   Settings (account stem, e-mail, partition lists): see _slurmtools.py.
 #   Precedence: flags > ~/.config/slurmtools.toml > env (SLURMER_ACCOUNT_BASE,
@@ -114,6 +115,10 @@ def parse() -> argparse.Namespace:
                         "prints the job ID")
     p.add_argument("--no-retry", action="store_true",
                    help="With --submit: no tenacity watcher")
+    p.add_argument("--fit", action="store_true",
+                   help="Set -t and --mem (CPU jobs) from earlier runs of this job "
+                        "name in ./jobs.jsonl, with headroom; -t/--mem are the "
+                        "fallback when there is no history")
     return p.parse_args()
 
 
@@ -288,6 +293,28 @@ def main() -> None:
     if a.A is None:
         a.A = st.default_account(gpu_job)
 
+    # ---------------- resources from earlier runs ----------
+    mode = "array" if a.array else "parallel" if a.parallel else "serial"
+    ledger = st.ledger_file()
+    runs = st.history(a.J, ledger) if os.path.exists(ledger) else []
+    if runs:
+        s = st.suggest(runs, len(lines), mode)
+        t_sug = f"{s['minutes'] // 60}:{s['minutes'] % 60:02d}"  # H:MM, as -t takes
+        mem_sug = st.fmt_mem_request(s["mem_mb"])
+        msg = (f"history: {s['runs']} completed run(s) of {a.J}, worst "
+               f"{st.fmt_minutes(s['worst_elapsed_min'])} and {st.fmt_mb(s['worst_rss_mb'])}")
+        if a.fit:
+            a.t = walltime(t_sug)
+            if not gpu_job:
+                a.mem = mem_sug
+            say(f"{msg}; using -t {a.t}" + ("" if gpu_job else f" --mem {a.mem}"))
+        else:
+            say(f"{msg}; suggest -t {t_sug}" + ("" if gpu_job else f" --mem {mem_sug}")
+                + " (or --fit)")
+    elif a.fit:
+        say(f"history: no completed runs of {a.J} in {ledger}; using -t {a.t}"
+            + (f" --mem {a.mem}" if a.mem else ""))
+
     logs_dir = os.path.join(a.l, a.J)
     if a.e is None and a.o is None:
         pat = "%A_%a" if a.array else "%A"
@@ -325,7 +352,8 @@ def main() -> None:
     if a.submit:
         jobid, watcher, ledger = st.submit_job(
             shfile, watch=not a.no_retry,
-            record={"cmdfile": os.path.abspath(a.cmdfile), "slurmer": vars(a)})
+            record={"cmdfile": os.path.abspath(a.cmdfile), "n_commands": len(lines),
+                    "mode": mode, "slurmer": vars(a)})
         print(jobid)
         say(f"submitted {shfile} as job {jobid}"
             + (f" (retry watcher {watcher})" if watcher else "")
