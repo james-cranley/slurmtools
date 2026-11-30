@@ -58,3 +58,6 @@ __pycache__/
 # -----------------------
 # Custom: Add additional rules as needed
 # -----------------------
+
+# slurmtools job ledger (written by test runs)
+jobs.jsonl

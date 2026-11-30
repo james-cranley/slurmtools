@@ -1,0 +1,21 @@
+# slurmtools settings – copy to ~/.config/slurmtools.toml
+# These override the environment variables (SLURMER_ACCOUNT_BASE, MY_CAM_EMAIL);
+# command-line flags override both.
+
+# Account stem: -CPU or -GPU is appended (e.g. TEICHLAB-SL2-CPU)
+# account_base = "TEICHLAB-SL2"
+
+# E-mail notifications for slurmer scripts (--mail-type=ALL)
+# email = "crsid@cam.ac.uk"
+
+# Partitions qjump chooses between (default: qjump's built-in lists)
+# cpu_partitions = ["icelake", "icelake-himem", "sapphire", "cclake", "cclake-himem"]
+# gpu_partitions = ["ampere"]
+
+# Where tenacity's 1-CPU watcher jobs run ("auto" = shortest queue per qjump),
+# and on which account (default: the job's own, with -GPU replaced by -CPU)
+# watcher_partition = "auto"
+# watcher_account = "TEICHLAB-SL2-CPU"
+
+# Record submissions, outcomes and retries in jobs.jsonl
+# ledger = true

@@ -1,44 +1,66 @@
 # slurmtools
 
-A set of pragmatic helper scripts for Slurm users on the University of Cambridge clusters (and potentially adaptable elsewhere).
+Pragmatic helper scripts for SLURM users on the University of Cambridge clusters (CSD3), and adaptable elsewhere. They cover the whole life of a job, built so that both people and AI agents can follow it cheaply:
+
+| Step | Tool | What it does |
+|---|---|---|
+| Choose a queue | `qjump` | Picks the partition likely to start your job soonest |
+| Write a job | `slurmer` | Turns a text file of commands into a batch script; `--check` validates it, `--submit` submits it |
+| Submit | `sbatcher` | Submits any batch script, with automatic retries via `tenacity` |
+| Retry | `tenacity` | A tiny follow-up job that resubmits on TIMEOUT / OUT_OF_MEMORY with more time / cores |
+| Wait | `slurmwait` | Blocks until jobs end (following retries), then prints a summary |
+| Inspect | `slurmstat` | One line per job: state, exit code, time and memory used vs requested, failing commands |
+| Debug interactively | `bashaslurm` | Runs a batch script's body in your current shell |
+
+Every submission, final state and retry is recorded in `jobs.jsonl` in the directory you submitted from (see [Job ledger](#job-ledger)).
 
 ## Setup
 
-Make the tools available on your `$PATH`:
-
 ```bash
-cd # move to your HOME directory
+cd                                         # clone into your HOME directory
 git clone git@github.com:james-cranley/slurmtools.git
-chmod +x "$HOME/slurmtools/src"/* # makes the scripts executable (assumes you cloned the repo into HOME)
-export PATH="$HOME/slurmtools/src:$PATH" # Add to ~/.bashrc for persistence
+chmod +x "$HOME/slurmtools/src"/*
+export PATH="$HOME/slurmtools/src:$PATH"   # add to ~/.bashrc for persistence
 ```
 
-### Email notifications
+The Python tools need Python ≥ 3.8 as `python` on your PATH (e.g. conda's base environment); reading the settings file needs Python ≥ 3.11.
 
-If you want SLURM jobs submitted by `slurmer` to send email notifications, `set` the environment variable `MY_CAM_EMAIL`:
+### Settings
+
+Settings come from, highest priority first: command-line flags, then `~/.config/slurmtools.toml`, then environment variables, then built-in defaults. Copy [`slurmtools.example.toml`](slurmtools.example.toml) to `~/.config/slurmtools.toml` and edit it:
+
+| Setting | Environment variable | Default | Meaning |
+|---|---|---|---|
+| `account_base` | `SLURMER_ACCOUNT_BASE` | `TEICHMANN-SL3` (or `POLONIUS-TEICHMANN-SL3` if `mybalance` lists it) | Account stem; `-CPU` or `-GPU` is appended |
+| `email` | `MY_CAM_EMAIL` | none | Adds `--mail-type=ALL` e-mail notifications to `slurmer` scripts |
+| `cpu_partitions`, `gpu_partitions` | | `qjump`'s built-in lists | Partitions `qjump` chooses from |
+| `watcher_partition` | | `auto` (chosen by `qjump`) | Where `tenacity` watcher jobs run |
+| `watcher_account` | | the job's account, `-GPU` → `-CPU` | Account for watcher jobs |
+| `ledger` | | `true` | Write `jobs.jsonl` |
+
+Set `SLURMTOOLS_CONFIG` to read the settings file from elsewhere.
+
+## Quick start
 
 ```bash
-export MY_CAM_EMAIL=cr123@cam.ac.uk   # Replace with your CRSid email, 
+slurmer commands.txt -J my_job -t 2 -c 4 --check    # validate: partition, account, time limit, conda env
+slurmer commands.txt -J my_job -t 2 -c 4 --submit   # submit with automatic retries; prints the job ID
+slurmwait 12345678                                  # wait (following retries), then summarise
+slurmstat 12345678                                  # summary at any time
 ```
-
-Again consider adding this line to `~/.bashrc` for persistence.
 
 ## `qjump`
 <details>
 <summary>click here</summary>
 
-Identifies the Slurm partition with the **lowest** "Highest Priority" value among pending jobs blocked by the Priority reason, as a heuristic for the likely shortest queue.
-Partitions are separated into CPU and GPU classes; edit the lists in the `qjump` script as needed.
-
-**Usage:**
+Identifies the SLURM partition with the **lowest** "Highest Priority" value among pending jobs blocked by the Priority reason, as a heuristic for the likely shortest queue. Partitions with no Priority-blocked jobs count as 0 (the best case); ties are broken by fewest blocked jobs, then by list order. CPU and GPU partitions are listed at the top of the script, or come from the settings file via `slurmer`.
 
 ```bash
-qjump                # returns optimal CPU queue (default)
-qjump --device gpu   # returns optimal GPU queue
-qjump --table        # print table of all queues (with pending job stats)
+qjump                          # best CPU partition (default)
+qjump --device gpu             # best GPU partition
+qjump --partitions a,b,c       # choose among these partitions only
+qjump --table                  # table of all partitions with pending-job stats
 ```
-
-Output is a single partition name (unless `--table` is used).
 
 Credit: [Theo Nelson](mailto:tmn2126@columbia.edu) for the original idea.
 
@@ -48,172 +70,113 @@ Credit: [Theo Nelson](mailto:tmn2126@columbia.edu) for the original idea.
 <details>
 <summary>click here</summary>
 
-Generates SLURM submission scripts from a plain text file of commands. By default commands will be executed in series, however there is a seamless parallelisation (`--array` or `--parallel`) if each line is an independent job. It is particularly helpful when running multiple commands with varying parameterisations (i.e. bioinformatics...) because it reduces the slurm submission headache to creating a text file with one command per row. It also handles one-line jobs perfectly fine, making it flexible for all you slurm submissions.
+Generates SLURM batch scripts from a plain text file of commands, one per line. By default the commands run in series; `--parallel` or `--array` run them concurrently when each line is independent. It reduces SLURM submission to writing a text file with one command per row, and works just as well for one-line jobs.
 
-**Key features:**
+**Execution modes**
 
-* **Partition selection**:
+* **Serial** (default): commands run one after another (`parallel -j1`).
+* **Parallel** (`--parallel`): commands run concurrently with GNU Parallel, sharing the requested resources.
+* **Array** (`--array`): a SLURM array job, one task per command, each with the requested resources.
 
-  * Default is "auto": for CPU jobs, picks the optimal partition via `qjump`; for GPU jobs, picks via `qjump --device gpu`.
-  * Override with `-p <partition>`.
-* **Execution modes**:
+**Output modes**
 
-  * **Serial**: (default) runs commands one after another (`parallel -j1`).
-  * **Parallel**: runs commands concurrently with GNU Parallel (`--parallel`). Jobs share the requested resource.
-  * **Array**: creates a SLURM array job, one command per task (`--array`). Each job gets the requested resource.
-* **Logging**:
+* Default: the script is written to `<job-name>.sh` and printed on stdout (so `slurmer ... | sbatch` works), with notes on stderr.
+* `--quiet`: prints only the script's path.
+* `--check`: checks the partition exists (and has GPUs for GPU jobs), you have an association with the account on that partition, `-t` is within the partition/QOS limit (e.g. 36 h on SL2, 12 h on SL3), the conda env exists and the logs directory is writable. On its own it writes nothing.
+* `--submit`: checks, writes, submits with a `tenacity` retry watcher (`--no-retry` to skip it) and prints only the job ID on stdout.
 
-  * Each job’s logs are placed in a `logs/<job-name>/` directory by default.
-  * Each in non-array mode, each individual command (line from commands text file) has its own stderr and stdout.
-  * For future reference/debugging, the commands file and script file are kept in the logs diretory.
-* **Email notification**:
+**Arguments of note**
 
-  * Only included if `MY_CAM_EMAIL` is set.
-* **Conda**:
+* `-c <cores>`: required for CPU jobs. `-g <gpus>`: makes it a GPU job.
+* `-t <time>`: hours (`2`, `1.5`) or `H:MM[:SS]` (`0:30`).
+* `--mem <size>`: memory per node, e.g. `20G` (default: the partition's per-core allocation).
+* `-J <name>`: job name. `-A <account>`: account (default from settings). `-p <partition>`: default `auto` (via `qjump`).
+* `--conda <env>`: activate a conda environment first.
+* `--no-mps`: GPU + `--parallel` jobs use CUDA MPS for multi-process GPU sharing unless this is given.
 
-  * Optionally activate a specified conda environment.
-* **GPU jobs**:
+**Logging**: everything goes in `logs/<job-name>/`:
 
-  * Optional CUDA MPS for multi-process sharing with `--parallel`.
+* SLURM's `.o` / `.e` files (`%A_%a` for arrays);
+* for serial/parallel jobs, each command's stdout and stderr (`cmd1`, `cmd1.err`, ...) and `joblog.tsv`, GNU Parallel's table of exit code and runtime per command;
+* copies of the script (`slurm.sh`) and commands file, and `slurmer.json` with the settings used.
 
-**Basic usage:**
+The generated script exits with the commands' status, so a failed command makes the job FAILED (and e-mails and `tenacity` see it as a failure). On a `tenacity` retry, GNU Parallel reruns only the commands that failed or never ran.
 
-```bash
-slurmer <cmdfile> -J <job-name> -t <hours> -c <cores>
-```
+**Examples**
 
-**Examples:**
-
-Example `commands.txt`:
-```bash
-python myGPUscript.py --input A --anotherflag B
-python myGPUscript.py --input B --anotherflag D
-```
-
-Example `slurmer` calls:
 ```bash
 slurmer commands.txt -J testjob -t 2 -c 4                  # serial (default)
 slurmer commands.txt -J testjob -t 2 -c 4 --parallel       # run all commands concurrently
-slurmer commands.txt -J testjob -t 2 -g 1 --array          # as a SLURM array, 1 GPU each
+slurmer commands.txt -J testjob -t 2 -g 1 --array          # SLURM array, 1 GPU each
 slurmer commands.txt -J testjob -t 2 -g 1 --parallel       # concurrently, sharing 1 GPU
-slurmer commands.txt -J testjob -t 2 -c 4 --conda myenv    # run in conda environment
+slurmer commands.txt -J testjob -t 2 -c 4 --conda myenv    # in a conda environment
+slurmer commands.txt -J testjob -t 2 -c 4 --mem 32G --submit
 ```
 
-Example `slurmer`-generated script:
-```bash
-slurmer -g 1 -t 1 -J slurm_parallel_gpu --conda scanpy --parallel test_cmds.txt
->>> OUTPUT: slurm_parallel_gpu.sh
+**Dependencies**: Python ≥ 3.8, GNU Parallel (loaded with `module load` inside the script), `qjump`.
 
-#!/bin/bash
-#SBATCH -p ampere
-#SBATCH -A TEICHMANN-SL3-GPU
-#SBATCH -N 1
-#SBATCH -n 1
-#SBATCH --gres=gpu:1
-#SBATCH -t 1:00:00
-#SBATCH -J slurm_parallel_gpu
-#SBATCH -e ./logs/slurm_parallel_gpu/%x.e%A
-#SBATCH -o ./logs/slurm_parallel_gpu/%x.o%A
-#SBATCH --mail-type=ALL
-#SBATCH --mail-user=jc2226@cam.ac.uk
+**Testing**: `cd ~/slurmtools/test && bash test.sh`, then inspect the logs; `bash reset.sh` cleans up.
 
-eval "$(conda shell.bash hook)"
-conda activate scanpy
+</details>
 
-module load parallel/20240922
-# ---- CUDA MPS for multi-process GPU sharing ------------
-MPS_BASE="${TMPDIR:-/tmp}/mps_${SLURM_JOB_ID}"
-mkdir -p "${MPS_BASE}"
-export CUDA_MPS_PIPE_DIRECTORY="${MPS_BASE}"
-export CUDA_MPS_LOG_DIRECTORY="${MPS_BASE}"
-nvidia-cuda-mps-control -d
+## `sbatcher`
+<details>
+<summary>click here</summary>
 
-mkdir -p ./logs/slurm_parallel_gpu
-parallel --result ./logs/slurm_parallel_gpu/{#}/{#} < test_cmds.txt
-
-echo quit | nvidia-cuda-mps-control
-```
-
-Example of logging (same commands run in serial, parallel and array):
-```bash
-.
-├── commands.txt
-├── logs
-│   ├── slurm_array
-│   │   ├── commands.txt
-│   │   ├── slurm_array.10805579.e
-│   │   ├── slurm_array.10805579.o
-│   │   └── slurm.sh
-│   ├── slurm_parallel
-│   │   ├── cmd1
-│   │   ├── cmd1.err
-│   │   ├── cmd1.seq
-│   │   ├── cmd2
-│   │   ├── cmd2.err
-│   │   ├── cmd2.seq
-│   │   ├── cmd3
-│   │   ├── cmd3.err
-│   │   ├── cmd3.seq
-│   │   ├── commands.txt
-│   │   ├── slurm_parallel.10805577.e
-│   │   ├── slurm_parallel.10805577.o
-│   │   └── slurm.sh
-│   └── slurm_serial
-│       ├── cmd1
-│       ├── cmd1.err
-│       ├── cmd1.seq
-│       ├── cmd2
-│       ├── cmd2.err
-│       ├── cmd2.seq
-│       ├── cmd3
-│       ├── cmd3.err
-│       ├── cmd3.seq
-│       ├── commands.txt
-│       ├── slurm_serial.10805576.e
-│       ├── slurm_serial.10805576.o
-│       └── slurm.sh
-├── reset.sh
-├── slurm_array.sh
-├── slurm_parallel.sh
-├── slurm_serial.sh
-└── test.sh
-```
-
-**Arguments of note:**
-
-* `-c <cores>`: required for CPU jobs.
-* `-g <gpus>`: triggers GPU job mode.
-* `-J <name>`: sets the SLURM job name.
-* `-t <hours>`: sets walltime (hours).
-* `--parallel` / `--array`: mutually exclusive execution modes.
-* `--conda <env>`: activates a named conda environment before running commands.
-
-The script outputs a batch file named `<job-name>.sh` and prints log/submit instructions.
-
-**One-liner:**
-
-Running `slurmer` generates a slurm script, enabling inspection. This can then be dispatched with `sbatch slurmeroutputscript.sh`. Alternatively, you can pipe the output directly to `sbatch`, like so:
+Submits any SLURM batch script from the current directory and queues a `tenacity` watcher job that retries it on TIMEOUT or OUT_OF_MEMORY. It must be run on a login node (it checks the hostname contains "login"). It copies the script next to its logs for provenance, prints the job ID on stdout and records both jobs in `jobs.jsonl`.
 
 ```bash
-slurmer commands.txt -J my_job -t 1 -c 2 | sbatch
+sbatcher myjob.sh                                  # submit with default retry settings
+sbatcher myjob.sh --max-retries 3 --time-increment 1
+sbatcher myjob.sh --no-retry --quiet               # plain submission; prints only the job ID
 ```
 
-**Dependencies:**
+</details>
 
-* Python 3
-* `GNU Parallel` (loaded via module inside the batch script)
-* `qjump` script (on PATH or in the same directory as `slurmer`)
+## `tenacity`
+<details>
+<summary>click here</summary>
 
-**Testing:**
+The retry watcher. `sbatcher` and `slurmer --submit` queue it as a 1-CPU, 15-minute job on the partition `qjump` picks with `--dependency=afterany:<jobid>`, so it starts when the watched job ends and survives login-node reboots (unlike the earlier `screen`-based version). It:
 
-You can test whether it works on your system by running:
+1. reads the job's final state from `sacct` and records it in `jobs.jsonl`;
+2. on **TIMEOUT**, adds `--time-increment` hours (default 2), up to `--max-hours` (default 36) and the account's QOS limit;
+3. on **OUT_OF_MEMORY** (CPU jobs only), adds `--core-increment` cores (default 2) up to `--max-cores` (default 16), and scales `--mem` by the same factor if the script sets it;
+4. writes `<script>.retry<N>.sh` in the log directory (array jobs: only the failed task indices), submits it from the original working directory, and queues a watcher for the retry, up to `--max-retries` (default 3).
+
+Other failures (non-zero exit codes, cancellations) are recorded but not retried. Each watcher logs to `<logdir>/tenacity.<jobid>.log`. It reads `#SBATCH` options in short or long form (`-c 4`, `--cpus-per-task=4`, `--time=`, `--mem=`, ...).
+
+</details>
+
+## `slurmstat`
+<details>
+<summary>click here</summary>
+
+A compact status report, designed to replace `squeue` + `sacct` + reading logs:
+
+```text
+$ slurmstat 42245840
+42245840  t_fail  FAILED  exit=1:0  time 00:00:09/00:05:00 (3%)  mem 23M/3.3G (1%)  1cpu
+  -- 42245840 command 2 failed (exit 1, signal 0): false
+```
+
+* One line per job (state, exit code, elapsed vs limit, peak vs requested memory, CPUs); array jobs get a summary line plus the tasks that didn't complete (`--all` lists every task).
+* For failures: the failing commands from `joblog.tsv` with the end of their stderr, or else the end of the job's stderr (`--tail N` lines, default 20).
+* Hints when a completed job used under a quarter of its time limit or memory.
+* `--json` for machine-readable output.
+* Exit status: 0 all completed, 1 some failed, 2 some still pending/running, 3 not found.
+
+</details>
+
+## `slurmwait`
+<details>
+<summary>click here</summary>
+
+Waits until jobs end, then prints the `slurmstat` summary. It checks `sacct` every `--interval` seconds (default 60) and prints a line only when a state changes. If a job fails and has a `tenacity` watcher, it waits for the watcher and follows the retry, so the final report is about the last attempt (`--no-follow` to stop at the first). `--timeout MIN` gives up after MIN minutes (exit 2). Exit status otherwise as `slurmstat`.
 
 ```bash
-cd ~/slurmtools/test # go to test area
-bash test.sh
+slurmwait 12345678 12345679 --interval 120
 ```
-
-Then inspect the logs / errors. To reset run `bash reset.sh`.
 
 </details>
 
@@ -221,91 +184,33 @@ Then inspect the logs / errors. To reset run `bash reset.sh`.
 <details>
 <summary>click here</summary>
 
-Strips all `#SBATCH` lines from a SLURM script, so you can safely run the body of a batch script interactively (e.g., via `sintr`):
+Strips the `#SBATCH` lines and the shebang from a SLURM script and **runs** the remainder in `bash`, so you can execute the body of a batch script interactively (e.g. inside a `sintr` session):
 
 ```bash
 bashaslurm slurmscript.sh
 ```
 
-The result is printed to standard output.
+To just see the stripped script without running it: `grep -v -e '^#SBATCH' -e '^#!' slurmscript.sh`.
 </details>
 
-## `sbatcher`
-<details>
-<summary>click here</summary>
+## Job ledger
 
-Launches a SLURM batch script **and** starts a detached watcher that will automatically retry the job if it times‑out or runs out of memory.  
-It is a thin wrapper around `sbatch`, `screen`, and the companion `tenacity` script.
-As is also the case for standard `sbatch` dispatching, jobs should be dispatched when on a *login* node (`sbatcher` checks using string search 'login' as a heuristic).
+`jobs.jsonl` (in the directory you submitted from) gets one JSON line per event:
 
-**Key features**
+| `event` | Written by | Contents |
+|---|---|---|
+| `submit` | `slurmer --submit`, `sbatcher` | job and watcher IDs, script, working and log directories, resources, git commit (and whether the tree was dirty), commands file and `slurmer` settings |
+| `final` | `tenacity` | the job's final state counts and failed tasks |
+| `retry` | `tenacity` | new job ID, the job it retries, why (e.g. `TIMEOUT: time 00:02:00 → 00:05:00`), its watcher |
+| `gave_up` | `tenacity` | why retrying stopped (cap reached, sbatch failed) |
 
-* Parses the `#SBATCH -o …` line to discover the run‑time log directory, copies
-  the original script there for provenance, and drops all watcher logs into
-  the same directory.
-* Submits the SLURM job and records the Job ID.
-* Spawns a detached `screen` session named `tenacity.<JOBID>` running the
-  watcher.
+It answers "what exactly did I run, from which commit, and what happened?" for people, and gives AI agents a cheap record across sessions. It's small; consider committing it in analysis repos.
 
-**Basic usage**
+## For AI agents
 
-```bash
-sbatcher myjob.sh                          # normal
-sbatcher myjob.sh --max-retries 3          # verbose, pass args to tenacity
-```
-
-**Two-liner with `slurmer`**
-
-```bash
-slurmer commands.txt -J my_job -t 1 -c 2
-sbatcher my_job.sh # the job is now dispatched and will retry if OOM/TIMEOUT
-```
-
-*Everything after the batch‑script name is forwarded to `tenacity` unchanged.*
-</details>
-
-## `tenacity`
-<details>
-<summary>click here</summary>
-
-A Python watcher that monitors a running SLURM job and, on resource failure,
-resubmits an edited copy of the job script with more wall‑time or more CPUs.
-
-**Retries**
-
-* **Timeout**   → adds `--time` by `--time-increment` hours (default `+2 h`)
-* **Out‑of‑memory** (exit 137 / Reason=`OutOfMemory`) → adds cores by
-  `--core-increment` (default `+2`)
-* Caps are enforced by `--max-hours` and `--max-cores`.
-* GPU jobs are never retried for OOM because memory is GPU‑tied.
-
-**How it works**
-
-1. Polls `sacct` for `State`, `ExitCode`, and `Reason`.
-2. Classifies failure (timeout, OOM, or other).
-3. Creates a new script `slurm___TO<n>.sh` or `slurm___OOM<n>.sh`
-   * patches `#SBATCH -t …` or `#SBATCH -c …`
-   * injects `#SBATCH -D <original‑working‑dir>` so relative paths still work
-4. Resubmits and continues until success or retry cap.
-
-**Typical call**
-
-```bash
-tenacity -s myjob.sh --jobid 123456          --max-retries 3  --time-increment 1 --poll 120
-```
-
-Any arguments accepted by `tenacity` can be forwarded through `sbatcher`:
-
-```bash
-sbatcher run_big_job.sh --max-retries 3 --time-increment 1
-```
-
-All watcher activity is written to `tenacity.log` in the same directory
-specified by the original `#SBATCH -o` path.
-</details>
+See [`AGENTS.md`](AGENTS.md): a one-page guide to using these tools with minimal tokens.
 
 ---
 
-[James Cranley](mailto:jc2226@cam.ac.uk)  
-June 2025
-
+[James Cranley](mailto:jc2226@cam.ac.uk)
+June 2025, updated November 2026

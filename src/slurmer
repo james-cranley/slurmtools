@@ -1,7 +1,8 @@
 #!/usr/bin/env python
-# slurmer4 · James Cranley · updated Jun 2025
+# slurmer · James Cranley · updated Nov 2026
 #
-# Build a SLURM batch script from <cmdfile>.
+# Build a SLURM batch script from <cmdfile> (one shell command per line),
+# and optionally check and submit it.
 #
 #   Execution modes
 #     • default   : serial (-j1) with GNU Parallel
@@ -10,39 +11,55 @@
 #
 #   Partition selection
 #     -p NAME     : use NAME verbatim
-#     -p auto     : (default) let qjump choose
-#                     · CPU job →  qjump           (device=cpu)
-#                     · GPU job →  qjump --device gpu
+#     -p auto     : (default) let qjump choose (CPU or GPU partitions)
 #
-#   E-mail notifications
-#     If the environment variable MY_CAM_EMAIL is set, two SBATCH directives
-#       #SBATCH --mail-type=ALL
-#       #SBATCH --mail-user=<MY_CAM_EMAIL>
-#     are added; otherwise no mail directives are emitted.
+#   Output
+#     default     : script on stdout (so `slurmer ... | sbatch` works), notes on stderr
+#     --quiet     : print only the script's path
+#     --check     : validate partition/account/time/conda env; write nothing
+#     --submit    : check, write, submit with a tenacity retry watcher; print the job ID
 #
-#   Added in this version
-#     • Improved array-mode logging: %A_%a in filenames
-#     • Save final configuration as logs/<jobname>/slurmer.json
+#   Settings (account stem, e-mail, partition lists): see _slurmtools.py.
+#   Precedence: flags > ~/.config/slurmtools.toml > env (SLURMER_ACCOUNT_BASE,
+#   MY_CAM_EMAIL) > built-in defaults.
+#
+#   Logs go to <logs>/<jobname>/: SLURM .o/.e files, one stdout/.err per command
+#   (cmdN, cmdN.err), joblog.tsv (exit code and runtime per command), copies of
+#   the script and commands file, and slurmer.json (the settings used).
 # ---------------------------------------------------------------------
 
 import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
 import textwrap
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _slurmtools as st  # noqa: E402
 
-# ───────────────────────── helpers ─────────────────────────
-def sh(cmd: str) -> str:
-    """Run *cmd* in the shell and return STDOUT (no trailing newline)."""
-    proc = subprocess.run(
-        cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"{cmd!r} failed: {proc.stderr.strip()}")
-    return proc.stdout.rstrip()
+
+def walltime(s: str) -> str:
+    """Parse -t as hours ("2", "1.5") or H:MM[:SS] ("0:30", "1:30:00").
+
+    Returns SLURM's HH:MM:SS form (tenacity also parses this form)."""
+    try:
+        if ":" in s:
+            parts = [int(x) for x in s.split(":")]
+            if len(parts) not in (2, 3) or any(x < 0 for x in parts):
+                raise ValueError
+            h, m, sec = (parts + [0])[:3]
+        else:
+            total_min = round(float(s) * 60)
+            if total_min <= 0:
+                raise ValueError
+            h, m = divmod(total_min, 60)
+            sec = 0
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"invalid walltime {s!r}: use hours (2, 1.5) or H:MM[:SS]"
+        )
+    return f"{h:02d}:{m:02d}:{sec:02d}"
 
 
 # ───────────────────────── argparse ─────────────────────────
@@ -51,121 +68,123 @@ def parse() -> argparse.Namespace:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=textwrap.dedent(
             """\
-            slurmer4: build a SLURM batch script from <cmdfile>.
+            slurmer: build a SLURM batch script from <cmdfile> (one command per line).
 
               • default   : serial (-j1) with GNU Parallel
               • --parallel: concurrent execution with GNU Parallel
               • --array   : SLURM array (one line per task)
 
-            Partition selection:
-              -p auto   : (default) choose with `qjump` (CPU) or `qjump --device gpu`
-              -p NAME   : use NAME verbatim
+            Typical use:
+              slurmer cmds.txt -J name -t 2 -c 4 --check     # validate only
+              slurmer cmds.txt -J name -t 2 -c 4 --submit    # prints the job ID
+              slurmwait <jobid>                              # wait, then summarise
             """
         ),
     )
     p.add_argument("cmdfile", help="Text file: one shell command per line")
-    p.add_argument(
-        "-p",
-        "--partition",
-        dest="p",
-        default="auto",
-        help="Partition name or 'auto' to query via qjump",
-    )
-    p.add_argument("-A")
+    p.add_argument("-p", "--partition", dest="p", default="auto",
+                   help="Partition name or 'auto' (default) to choose via qjump")
+    p.add_argument("-A", help="Account (default: from settings, e.g. TEICHLAB-SL2-CPU)")
     p.add_argument("-N", type=int, default=1)
     p.add_argument("-n", type=int, default=1)
-    p.add_argument("-c", type=int)
+    p.add_argument("-c", type=int, help="Cores (required for CPU jobs)")
     p.add_argument("-g", type=int, help="GPUs per node (defines GPU job)")
-    p.add_argument("-t", type=int, required=True, help="Walltime (hours)")
+    p.add_argument("-t", type=walltime, required=True,
+                   help="Walltime: hours (2, 1.5) or H:MM[:SS] (0:30)")
+    p.add_argument("--mem", help="Memory per node, e.g. 20G (default: the "
+                   "partition's per-core allocation)")
     p.add_argument("-J", required=True, help="SLURM job-name")
     p.add_argument("-l", default="./logs", help="Base logs directory")
     p.add_argument("-e")
     p.add_argument("-o")
     p.add_argument("--conda", help="Conda environment to activate")
-    p.add_argument(
-        "--parallel",
-        action="store_true",
-        help="Run commands concurrently with GNU Parallel",
-    )
-    p.add_argument(
-        "--array",
-        action="store_true",
-        help="Submit each command as a SLURM array task",
-    )
-    p.add_argument(
-        "--no-mps",
-        action="store_true",
-        help="Disable CUDA MPS (only matters for GPU + --parallel)",
-    )
+    p.add_argument("--parallel", action="store_true",
+                   help="Run commands concurrently with GNU Parallel")
+    p.add_argument("--array", action="store_true",
+                   help="Submit each command as a SLURM array task")
+    p.add_argument("--no-mps", action="store_true",
+                   help="Disable CUDA MPS (only matters for GPU + --parallel)")
+    p.add_argument("--quiet", action="store_true",
+                   help="Print only the script path (or job ID with --submit)")
+    p.add_argument("--check", action="store_true",
+                   help="Validate partition, account, time limit and conda env; "
+                        "on its own, writes nothing")
+    p.add_argument("--submit", action="store_true",
+                   help="Check, write and submit (with a tenacity retry watcher); "
+                        "prints the job ID")
+    p.add_argument("--no-retry", action="store_true",
+                   help="With --submit: no tenacity watcher")
     return p.parse_args()
 
 
-# ───────────────────────── main ────────────────────────────
-def main() -> None:
-    a = parse()
+# ───────────────────────── partition ─────────────────────────
+def choose_partition(gpu_job: bool) -> str:
+    """Ask qjump for the partition with the shortest expected queue."""
+    try:
+        return st.qjump_partition(gpu_job)
+    except RuntimeError as e:
+        # Never emit '#SBATCH -p <garbage>' if qjump gives nothing usable
+        sys.exit(f"slurmer: {e}; pass -p NAME")
 
-    # --------------- choose partition early ----------------
-    cpu_job = a.g is None
-    gpu_job = not cpu_job
 
-    if a.p.lower() == "auto":
-        qjump_exe = shutil.which("qjump") or os.path.join(
-            os.path.dirname(os.path.realpath(__file__)), "qjump"
-        )
-        if not os.path.exists(qjump_exe):
-            sys.exit(
-                "auto-partition requested but `qjump` not found in PATH or next to slurmer4"
-            )
+# ───────────────────────── checks ─────────────────────────
+def check(a, gpu_job: bool):
+    """Return (errors, warnings) for things sbatch would reject or that would
+    fail at run time, so they're caught before waiting in the queue."""
+    errors, warns = [], []
+    try:
+        info = st.partition_info(a.p)
+    except RuntimeError as e:
+        info = None
+        warns.append(f"could not query partition {a.p}: {e}")
+    else:
+        if info is None:
+            errors.append(f"partition {a.p!r} does not exist")
+        elif gpu_job and not info[1]:
+            errors.append(f"GPU job but partition {a.p} has no GPUs")
+        elif not gpu_job and info[1]:
+            warns.append(f"CPU job on GPU partition {a.p}")
+
+    qos = st.account_qos(a.A, a.p)
+    if qos == "":
+        errors.append(f"you have no association with account {a.A} on partition {a.p}")
+    elif qos is None:
+        warns.append(f"could not look up account {a.A}")
+
+    minutes = st.to_minutes(a.t)
+    limit = st.max_walltime(a.A, a.p) if qos != "" else None
+    if limit and minutes > limit:
+        errors.append(f"-t {a.t} exceeds the {st.fmt_minutes(limit)} limit for "
+                      f"{a.A} on {a.p}")
+
+    if a.conda:
         try:
-            a.p = sh(f"{qjump_exe} --device gpu" if gpu_job else qjump_exe)
-        except Exception as e:
-            sys.exit(f"qjump failed: {e}")
-
-    # ---------------- argument sanity checks ---------------
-    if a.parallel and a.array:
-        sys.exit("Choose either --parallel or --array, not both.")
-
-    if not os.path.isfile(a.cmdfile):
-        sys.exit(f"File not found: {a.cmdfile}")
-    with open(a.cmdfile) as fh:
-        lines = [ln.rstrip() for ln in fh if ln.strip()]
-    if not lines:
-        sys.exit("Command file is empty")
-
-    if cpu_job and a.c is None:
-        sys.exit("CPU job: supply -c <cores>")
-
-    # Prevent accidental GPU partition on CPU job
-    if cpu_job and a.p == "ampere":
-        a.p = "icelake-himem"
-
-    # --------------- logs / account defaults ---------------
-    logs_dir = os.path.join(a.l, a.J)
-    os.makedirs(logs_dir, exist_ok=True)
-
-    if a.A is None:
-        pref = "" if sh("mybalance | grep POLONIUS | wc -l") == "0" else "POLONIUS-"
-        a.A = f"{pref}TEICHMANN-SL3-{'GPU' if gpu_job else 'CPU'}"
-
-    # ----------- logging: array vs non-array ----------------
-    array_mode = a.array
-    parallel_mode = a.parallel
-    serial_mode = not array_mode and not parallel_mode
-
-    if a.e is None and a.o is None:
-        if array_mode:
-            a.e = os.path.join(logs_dir, f"{a.J}.%A_%a.e")
-            a.o = os.path.join(logs_dir, f"{a.J}.%A_%a.o")
+            envs = json.loads(st.run(["conda", "env", "list", "--json"], timeout=60))["envs"]
+        except (RuntimeError, ValueError, KeyError) as e:
+            warns.append(f"could not list conda envs: {e}")
         else:
-            a.e = os.path.join(logs_dir, f"{a.J}.%A.e")
-            a.o = os.path.join(logs_dir, f"{a.J}.%A.o")
+            names = {os.path.basename(e) for e in envs} | set(envs)
+            if a.conda not in names:
+                errors.append(f"conda env {a.conda!r} not found")
 
-    # --------------- mode flags & helpers ------------------
+    base = os.path.abspath(a.l)
+    while not os.path.exists(base):
+        base = os.path.dirname(base)
+    if not os.access(base, os.W_OK):
+        errors.append(f"logs directory {a.l} is not writable")
+    return errors, warns
+
+
+# ───────────────────────── script ─────────────────────────
+def build_script(a, gpu_job, n_lines, logs_dir) -> str:
+    array_mode, parallel_mode = a.array, a.parallel
     use_mps = gpu_job and parallel_mode and not a.no_mps
+    email = st.config()["email"]
+    joblog = f"{logs_dir}/joblog.tsv"
     result_pattern = f"{logs_dir}/cmd{{#}}"
-
-    # --------------- build SBATCH script -------------------
-    email_env = os.getenv("MY_CAM_EMAIL")  # ← e-mail trigger
+    # On a tenacity retry SLURMTOOLS_RESUME=1 is set, so GNU Parallel reruns
+    # only the commands that failed or never ran (per the joblog).
+    resume = "${SLURMTOOLS_RESUME:+--resume-failed}"
 
     sb = [
         "#!/bin/bash",
@@ -174,33 +193,29 @@ def main() -> None:
         f"#SBATCH -N {a.N}",
         f"#SBATCH -n {a.n}",
         f"#SBATCH --gres=gpu:{a.g}" if gpu_job else f"#SBATCH -c {a.c}",
-        f"#SBATCH -t {a.t}:00:00",
+        f"#SBATCH -t {a.t}",
         f"#SBATCH -J {a.J}",
         f"#SBATCH -e {a.e}",
         f"#SBATCH -o {a.o}",
     ]
-
-    if email_env:
-        sb += [
-            "#SBATCH --mail-type=ALL",
-            f"#SBATCH --mail-user={email_env}",
-        ]
-
-    sb.append("")  # blank line after SBATCH directives
-
+    if a.mem:
+        sb.append(f"#SBATCH --mem={a.mem}")
+    if email:
+        sb += ["#SBATCH --mail-type=ALL", f"#SBATCH --mail-user={email}"]
     if array_mode:
-        sb += [f"#SBATCH --array=1-{len(lines)}", ""]
+        sb.append(f"#SBATCH --array=1-{n_lines}")
+    sb.append("")
 
     if a.conda:
-        sb += [
-            'eval "$(conda shell.bash hook)"',
-            f"conda activate {a.conda}",
-            "",
-        ]
-
+        sb += ['eval "$(conda shell.bash hook)"', f"conda activate {a.conda}", ""]
     if not array_mode:
         sb.append("module load parallel/20240922")
-
+    sb += [
+        'echo "Started at: $(date)"',
+        'echo "Submission node: $SLURM_SUBMIT_HOST"',
+        "start_ts=$(date +%s)",
+        "",
+    ]
     if use_mps:
         sb += [
             "# ---- CUDA MPS for multi-process GPU sharing ------------",
@@ -208,58 +223,125 @@ def main() -> None:
             'mkdir -p "${MPS_BASE}"',
             'export CUDA_MPS_PIPE_DIRECTORY="${MPS_BASE}"',
             'export CUDA_MPS_LOG_DIRECTORY="${MPS_BASE}"',
-            'nvidia-cuda-mps-control -d',
+            "nvidia-cuda-mps-control -d",
             "",
         ]
 
+    sb.append(f"mkdir -p {logs_dir}")
     if array_mode:
         sb += [
-            f"mkdir -p {logs_dir}",
             f'CMD=$(sed -n "${{SLURM_ARRAY_TASK_ID}}p" {a.cmdfile})',
             'echo "▶ $CMD"',
             'eval "$CMD"',
+            "rc=$?  # keep the command's status: the job must fail if it failed",
         ]
-    elif serial_mode:
+    else:
+        jobs = "-j1 " if not parallel_mode else ""
         sb += [
-            f"mkdir -p {logs_dir}",
-            f"parallel -j1 --result '{result_pattern}' < {a.cmdfile}",
+            f"parallel {jobs}--joblog '{joblog}' {resume} --result '{result_pattern}' < {a.cmdfile}",
+            "rc=$?  # GNU Parallel exits with the number of failed commands",
         ]
-    else:  # parallel_mode
-        sb += [
-            f"mkdir -p {logs_dir}",
-            f"parallel --result '{result_pattern}' < {a.cmdfile}",
-        ]
-
     if use_mps:
         sb += ["", "echo quit | nvidia-cuda-mps-control"]
 
-    sb.append("")  # trailing newline
-    script_txt = "\n".join(sb)
+    sb += [
+        "",
+        "end_ts=$(date +%s)",
+        "elapsed=$((end_ts - start_ts))",
+        'printf "Elapsed time: %02d:%02d:%02d\\n" \\',
+        "  $((elapsed/3600)) $(((elapsed%3600)/60)) $((elapsed%60))",
+        'echo "Finished at: $(date)"',
+        'echo "Status summary: slurmstat $SLURM_JOB_ID"',
+        "",
+        "# Exit with the commands' status (not the echo above), so SLURM,",
+        "# e-mail and tenacity all see failures as failures",
+        'exit "$rc"',
+        "",
+    ]
+    return "\n".join(sb)
 
-    # --------------- emit script ---------------------------
-    sys.stdout.write(script_txt)
+
+# ───────────────────────── main ────────────────────────────
+def main() -> None:
+    a = parse()
+    gpu_job = a.g is not None
+    say = (lambda *x: None) if a.quiet else (lambda m: sys.stderr.write(m + "\n"))
+
+    # ---------------- argument sanity checks ---------------
+    if a.parallel and a.array:
+        sys.exit("slurmer: choose either --parallel or --array, not both.")
+    if not os.path.isfile(a.cmdfile):
+        sys.exit(f"slurmer: file not found: {a.cmdfile}")
+    with open(a.cmdfile) as fh:
+        lines = [ln.rstrip() for ln in fh if ln.strip()]
+    if not lines:
+        sys.exit("slurmer: command file is empty")
+    if not gpu_job and a.c is None:
+        sys.exit("slurmer: CPU job: supply -c <cores>")
+
+    # ---------------- partition & account ------------------
+    if a.p.lower() == "auto":
+        a.p = choose_partition(gpu_job)
+    gpu_parts = st.config()["gpu_partitions"] or ["ampere"]
+    if not gpu_job and a.p in gpu_parts:  # prevent accidental GPU partition
+        a.p = "icelake-himem"
+    if a.A is None:
+        a.A = st.default_account(gpu_job)
+
+    logs_dir = os.path.join(a.l, a.J)
+    if a.e is None and a.o is None:
+        pat = "%A_%a" if a.array else "%A"
+        a.e = os.path.join(logs_dir, f"{a.J}.{pat}.e")
+        a.o = os.path.join(logs_dir, f"{a.J}.{pat}.o")
+
+    script_txt = build_script(a, gpu_job, len(lines), logs_dir)
+
+    # ---------------- checks -------------------------------
+    if a.check or a.submit:
+        errors, warns = check(a, gpu_job)
+        for w in warns:
+            sys.stderr.write(f"slurmer: warning: {w}\n")
+        for e in errors:
+            sys.stderr.write(f"slurmer: error: {e}\n")
+        if errors:
+            sys.exit(1)
+        say(f"check OK: partition {a.p}, account {a.A}, time {a.t}"
+            + (f", conda {a.conda}" if a.conda else ""))
+        if not a.submit:
+            return  # --check alone is a dry run
+
+    # ---------------- write script & diagnostics -----------
+    os.makedirs(logs_dir, exist_ok=True)
     shfile = f"{a.J}.sh"
     with open(shfile, "w") as fh:
         fh.write(script_txt)
-
-    # --------------- save diagnostics ----------------------
     shutil.copyfile(shfile, os.path.join(logs_dir, "slurm.sh"))
     shutil.copyfile(a.cmdfile, os.path.join(logs_dir, "commands.txt"))
-
-    # — new: save configuration to slurmer.json -------------
     cfg_path = os.path.join(logs_dir, "slurmer.json")
     with open(cfg_path, "w") as jf:
         json.dump(vars(a), jf, indent=2, sort_keys=True)
 
-    script_dir = os.path.dirname(os.path.abspath(shfile))
-
-    sys.stderr.write(
-        f"\nWrote batch script       : {shfile}\n"
-        f"Script directory           : {script_dir}\n"
-        f"Logs directory             : {os.path.abspath(logs_dir)}\n"
-        f"Config snapshot            : {cfg_path}\n"
-        f"Submit (from login node)   : cd {script_dir} && sbatcher {shfile}\n"
-    )
+    # ---------------- submit or print ----------------------
+    if a.submit:
+        jobid, watcher, ledger = st.submit_job(
+            shfile, watch=not a.no_retry,
+            record={"cmdfile": os.path.abspath(a.cmdfile), "slurmer": vars(a)})
+        print(jobid)
+        say(f"submitted {shfile} as job {jobid}"
+            + (f" (retry watcher {watcher})" if watcher else "")
+            + f"\nwait: slurmwait {jobid}   status: slurmstat {jobid}   ledger: {ledger}")
+    elif a.quiet:
+        print(os.path.abspath(shfile))
+    else:
+        sys.stdout.write(script_txt)
+        script_dir = os.path.dirname(os.path.abspath(shfile))
+        say(
+            f"\nWrote batch script         : {shfile}\n"
+            f"Logs directory            : {os.path.abspath(logs_dir)}\n"
+            f"Config snapshot           : {cfg_path}\n"
+            f"Submit (from login node)  : cd {script_dir} && sbatcher {shfile}\n"
+            f"  (or rerun with --submit)"
+        )
 
 
 # ───────────────────────── entry point ─────────────────────

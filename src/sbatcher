@@ -1,72 +1,67 @@
 #!/usr/bin/env python
 """
-sbatcher.py  –  submit a SLURM script and launch tenacity in a screen session
-usage: sbatcher.py mysbatch.sh [extra tenacity args]
+sbatcher – submit a SLURM batch script with automatic retries.
+
+Submits the script from the current directory, then queues a 1-CPU tenacity
+watcher job (--dependency=afterany) that resubmits it with more time or cores
+if it ends in TIMEOUT or OUT_OF_MEMORY. Both are recorded in ./jobs.jsonl.
+
+usage: sbatcher script.sh [--no-retry] [--quiet] [retry options]
+
+Prints the job ID on stdout (with --quiet, nothing else).
+Then: slurmwait <jobid>   (waits, following retries)  ·  slurmstat <jobid>
 """
-import argparse, os, re, shlex, subprocess, sys, textwrap, socket
+import argparse
+import os
+import shutil
+import socket
+import sys
+import textwrap
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _slurmtools as st  # noqa: E402
+
 
 def check_login_node():
     hn = socket.gethostname().lower()
-    if 'login' not in hn:
-        sys.exit(f"Error: sbatcher must be run on a login node (found: {hn}).\n"
-                 "This check avoids accidental job submission from a compute node.\n"
-                 "If you believe this is an error, edit sbatcher.py to adjust the check.")
+    if "login" not in hn:
+        sys.exit(f"sbatcher: must be run on a login node (found: {hn}).\n"
+                 "This avoids accidental job submission from a compute node.")
 
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(formatter_class=argparse.RawDescriptionHelpFormatter,
-        description=textwrap.dedent(__doc__))
-    p.add_argument('slurm', help='SLURM batch script')
-    p.add_argument('extra', nargs=argparse.REMAINDER, help='extra args passed to tenacity')
-    return p.parse_args()
-
-def extract_logdir(sbatch_file: str) -> str:
-    with open(sbatch_file) as fh:
-        for ln in fh:
-            if re.match(r'\s*#SBATCH\s+-o', ln):
-                path = ln.split()[-1].strip('\'"')
-                path = os.path.expandvars(path)
-                path = path.split('%')[0]
-                logdir = os.path.dirname(path) or '.'
-                if not os.path.isabs(logdir):
-                    logdir = os.path.normpath(os.path.join(os.path.dirname(sbatch_file), logdir))
-                return logdir
-    return os.path.normpath(os.path.join(os.path.dirname(sbatch_file), 'logs'))
-
-def run(cmd: str) -> str:
-    print(f'[sbatcher] $ {cmd}')
-    return subprocess.check_output(cmd, shell=True, text=True)
 
 def main() -> None:
+    p = argparse.ArgumentParser(formatter_class=argparse.RawDescriptionHelpFormatter,
+                                description=textwrap.dedent(__doc__))
+    p.add_argument("slurm", help="SLURM batch script")
+    p.add_argument("--no-retry", action="store_true", help="Don't queue a tenacity watcher")
+    p.add_argument("--quiet", action="store_true", help="Print only the job ID")
+    st.add_retry_args(p)
+    a = p.parse_args()
     check_login_node()
-    a = parse_args()
-    sbatch_script = os.path.abspath(a.slurm)
-    if not os.path.isfile(sbatch_script):
-        sys.exit(f'Error: {sbatch_script} not found')
 
-    logdir = extract_logdir(sbatch_script)
+    script = os.path.abspath(a.slurm)
+    if not os.path.isfile(script):
+        sys.exit(f"sbatcher: {script} not found")
+
+    # keep a copy of the script next to its logs, for provenance
+    info = st.parse_script(script)
+    logdir = st.log_dir(info, os.path.abspath(info["chdir"] or os.getcwd()))
     os.makedirs(logdir, exist_ok=True)
-    subprocess.run(['cp', sbatch_script, logdir], check=True)
-    print(f'[sbatcher] logdir = {logdir}')
+    if os.path.dirname(script) != logdir:
+        shutil.copy(script, logdir)
 
-    submit_out = run(f'sbatch {shlex.quote(sbatch_script)}')
-    jobid = submit_out.strip().split()[-1]
-    print(f'Submitted {sbatch_script} as SLURM job {jobid}')
+    jobid, watcher, ledger = st.submit_job(script, watch=not a.no_retry,
+                                           retry_args=st.retry_argv(a))
+    print(jobid)
+    if not a.quiet:
+        sys.stderr.write(
+            f"submitted {os.path.basename(script)} as job {jobid}"
+            + (f" (retry watcher {watcher})" if watcher else "") + "\n"
+            f"wait   : slurmwait {jobid}\n"
+            f"status : slurmstat {jobid}\n"
+            f"cancel : scancel {jobid}" + (f" {watcher}" if watcher else "") + "\n"
+            f"logs   : {logdir}   ledger: {ledger}\n")
 
-    screen_name = f'tenacity.{jobid}'
-    tenacity_cmd = ['tenacity', '-s', sbatch_script, '--jobid', jobid, *a.extra]
-    tenacity_cmd = ' '.join(map(shlex.quote, tenacity_cmd))
-    screen_cmd = (
-        f'screen -dmS {screen_name} bash -c '
-        f'"{tenacity_cmd} &> {os.path.join(logdir, "tenacity_screen.log")}"'
-    )
-    run(screen_cmd)
 
-    print(f'Started tenacity watcher in screen session: {screen_name}')
-    print('---------------------------------------------')
-    print(f'attach :  screen -r {screen_name}')
-    print(f'kill   :  screen -S {screen_name} -X quit')
-    print(f'logs   :  less {os.path.join(logdir, "tenacity_screen.log")}')
-    print('---------------------------------------------')
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

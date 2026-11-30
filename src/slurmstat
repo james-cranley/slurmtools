@@ -1,0 +1,48 @@
+#!/usr/bin/env python
+"""
+slurmstat – compact status of SLURM jobs, for people and AI agents.
+
+One line per job (array jobs: a summary line plus the tasks that didn't
+complete): state, exit code, elapsed/limit time, peak/requested memory, CPUs.
+For failed jobs it adds the failing commands from GNU Parallel's joblog.tsv
+with the end of their stderr, or else the end of the job's stderr.
+
+usage: slurmstat <jobid> [<jobid> ...] [--tail N] [--all] [--json]
+
+Exit status: 0 all COMPLETED · 1 some failed · 2 some still pending/running
+             3 job not found
+"""
+import argparse
+import json
+import os
+import sys
+import textwrap
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _slurmtools as st  # noqa: E402
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(formatter_class=argparse.RawDescriptionHelpFormatter,
+                                description=textwrap.dedent(__doc__))
+    p.add_argument("jobids", nargs="+")
+    p.add_argument("--tail", type=int, default=20, help="stderr lines per failure (default 20)")
+    p.add_argument("--all", action="store_true", help="list every array task")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    a = p.parse_args()
+
+    try:
+        js = st.jobs(a.jobids)
+    except RuntimeError as e:
+        sys.exit(f"slurmstat: {e}")
+    text, details = st.report(js, a.tail, a.all)
+    code = st.status_code(js)
+    if a.json:
+        print(json.dumps({"status": code, "jobs": js, "failures": details}, indent=1))
+    else:
+        print(text or f"no such job(s): {' '.join(a.jobids)}")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

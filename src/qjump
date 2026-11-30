@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 #
-# qjump2 – Pick the Slurm partition whose *highest* “Priority”-blocked job
+# qjump – Pick the Slurm partition whose *highest* “Priority”-blocked job
 #          has the smallest priority number.
 #
 # Usage
-#   qjump2                       # best CPU partition          (quiet)
-#   qjump2 -d gpu                # best GPU partition          (quiet)
-#   qjump2 -d cpu                # best CPU partition          (quiet, explicit)
-#   qjump2 -t                    # table for all partitions    (table)
+#   qjump                       # best CPU partition          (quiet)
+#   qjump -d gpu                # best GPU partition          (quiet)
+#   qjump -d cpu                # best CPU partition          (quiet, explicit)
+#   qjump -t                    # table for all partitions    (table)
 #
 # Options
 #   -d, --device {cpu|gpu}   choose device class (default cpu)
 #   -t, --table              show a summary table (mutually exclusive with -d)
+#   -P, --partitions a,b,c   consider only these partitions (overrides the lists
+#                            below; slurmer passes them from slurmtools.toml)
 #   -h, --help               print this help and exit
 #
 # Exit status
@@ -32,29 +34,35 @@ all_partitions=("${cpu_partitions[@]}" "${gpu_partitions[@]}")
 ########################################
 device="cpu"
 table=0
+partitions_override=""
 
 usage() { grep -E '^#( |$)' "$0" | sed 's/^#\s\?//'; exit "$1"; }
 
 while [[ $# -gt 0 ]]; do
     case $1 in
         -d|--device)
-            shift || { echo "qjump2: --device requires an argument" >&2; usage 1; }
+            shift || { echo "qjump: --device requires an argument" >&2; usage 1; }
             device=$1 ;;
         --device=*)
             device="${1#*=}" ;;
+        -P|--partitions)
+            shift || { echo "qjump: --partitions requires an argument" >&2; usage 1; }
+            partitions_override=$1 ;;
+        --partitions=*)
+            partitions_override="${1#*=}" ;;
         -t|--table) table=1 ;;
         -h|--help)  usage 0 ;;
-        *) echo "qjump2: unknown option: $1" >&2; usage 1 ;;
+        *) echo "qjump: unknown option: $1" >&2; usage 1 ;;
     esac
     shift
 done
 
 # Validate flags
 if (( table )) && [[ $device != "cpu" ]]; then
-    echo "qjump2: -t/--table cannot be combined with -d/--device" >&2
+    echo "qjump: -t/--table cannot be combined with -d/--device" >&2
     usage 1
 fi
-case $device in cpu|gpu) ;; *) echo "qjump2: --device must be 'cpu' or 'gpu'" >&2; usage 1 ;; esac
+case $device in cpu|gpu) ;; *) echo "qjump: --device must be 'cpu' or 'gpu'" >&2; usage 1 ;; esac
 
 ########################################
 # 3.   Decide query & target sets
@@ -73,44 +81,51 @@ else
         target_parts=("${cpu_partitions[@]}")
     fi
 fi
+if [[ -n $partitions_override ]]; then
+    IFS=, read -r -a query_parts <<< "$partitions_override"
+    target_parts=("${query_parts[@]}")
+fi
 part_list=$(join_by_comma "${query_parts[@]}")
 
 ########################################
-# 4.   One Slurm query → tmpfile
+# 4.   One Slurm query → per-partition stats
 ########################################
+# Every queried partition is reported, including those with no
+# Priority-blocked pending jobs (count 0, highest priority 0): an idle
+# partition is the best possible choice, so it must not be dropped.
+# Captured in a variable (no tmpfile); set -e/pipefail aborts on squeue failure.
 fmt="%Q %P %r"   # priority  partition  reason
-tmpfile=$(mktemp /tmp/qjump2.XXXXXX)
-
-squeue -h -p "$part_list" --states=PENDING -o "$fmt" |
-awk '
-    $3 == "Priority" {
-        p=$2; pr=$1+0
-        cnt[p]++
-        if (pr>max[p]) max[p]=pr
-    }
-    END { for (p in cnt) print p, cnt[p], max[p] }' > "$tmpfile"
+stats=$(
+    squeue -h -p "$part_list" --states=PENDING -o "$fmt" |
+    awk -v parts="${query_parts[*]}" '
+        BEGIN {
+            n = split(parts, P, " ")
+            for (i = 1; i <= n; i++) { cnt[P[i]] = 0; max[P[i]] = 0 }
+        }
+        $3 == "Priority" && ($2 in cnt) {
+            p = $2; pr = $1 + 0
+            cnt[p]++
+            if (pr > max[p]) max[p] = pr
+        }
+        # Print in the order the partitions are listed above, so ties are
+        # broken by list order (sort below is stable).
+        END { for (i = 1; i <= n; i++) print P[i], cnt[P[i]], max[P[i]] }'
+)
 
 ########################################
 # 5.   Output
 ########################################
-if (( table )); then
-    printf "%-18s %-17s %-15s\n" "Partition" "Count_Priority_Jobs" "Highest_Priority"
-    sort -k3,3n "$tmpfile" |
-    awk '{ printf "%-18s %-17s %-15s\n", $1, $2, $3 }'
-else
-    best_part=""
-    best_val=""
-    while read -r part cnt maxp; do
-        for t in "${target_parts[@]}"; do
-            if [[ $part == "$t" ]]; then
-                if [[ -z $best_part || $maxp -lt $best_val ]]; then
-                    best_part=$part
-                    best_val=$maxp
-                fi
-            fi
-        done
-    done < "$tmpfile"
-    printf '%s\n' "${best_part:-<none>}"
-fi
+# Rank by highest priority (ascending), then by number of blocked jobs.
+ranked=$(sort -s -k3,3n -k2,2n <<< "$stats")
 
-rm -f "$tmpfile"
+if (( table )); then
+    printf "%-18s %-20s %-15s\n" "Partition" "Count_Priority_Jobs" "Highest_Priority"
+    awk '{ printf "%-18s %-20s %-15s\n", $1, $2, $3 }' <<< "$ranked"
+else
+    best_part=$(head -n1 <<< "$ranked" | awk '{print $1}')
+    if [[ -z $best_part ]]; then
+        echo "qjump: could not determine a partition" >&2
+        exit 1
+    fi
+    printf '%s\n' "$best_part"
+fi

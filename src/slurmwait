@@ -1,0 +1,126 @@
+#!/usr/bin/env python
+"""
+slurmwait – wait for SLURM jobs to finish, then print a slurmstat summary.
+
+Checks sacct every --interval seconds (default 60) and prints a line to stderr
+only when a job's state changes. If a job fails and has a tenacity watcher
+(from sbatcher / slurmer --submit), it waits for the watcher and follows any
+retry, so the final answer is about the last attempt.
+
+usage: slurmwait <jobid> [<jobid> ...] [--interval S] [--timeout MIN]
+                 [--no-follow] [--tail N] [--json]
+
+Exit status: as slurmstat (0 all COMPLETED · 1 some failed · 3 not found),
+             or 2 if --timeout was reached first.
+"""
+import argparse
+import json
+import os
+import sys
+import textwrap
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _slurmtools as st  # noqa: E402
+
+
+def say(msg: str) -> None:
+    sys.stderr.write(f"[{time.strftime('%H:%M')}] {msg}\n")
+    sys.stderr.flush()
+
+
+def summary(js) -> str:
+    counts = {}
+    for j in js:
+        counts[j["state"]] = counts.get(j["state"], 0) + 1
+    return ", ".join(f"{v} {k}" if len(js) > 1 else k for k, v in sorted(counts.items()))
+
+
+def find_record(js, jobid, key="jobid"):
+    """Latest submit/retry ledger record (in the job's working directory) with
+    key == jobid. 'final'/'gave_up' lines are skipped: they carry the same job
+    ID but no watcher, and a 'final' line is written just before the retry."""
+    workdir = next((j["workdir"] for j in js if j["workdir"]), os.getcwd())
+    for rec in reversed(st.ledger_read(st.ledger_file(workdir))):
+        if rec.get("event") in ("submit", "retry") and rec.get(key) == jobid:
+            return rec
+    return None
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(formatter_class=argparse.RawDescriptionHelpFormatter,
+                                description=textwrap.dedent(__doc__))
+    p.add_argument("jobids", nargs="+")
+    p.add_argument("--interval", type=int, default=60, help="seconds between checks (min 10)")
+    p.add_argument("--timeout", type=float, default=0, help="give up after MIN minutes (0 = never)")
+    p.add_argument("--no-follow", action="store_true", help="don't follow tenacity retries")
+    p.add_argument("--tail", type=int, default=20)
+    p.add_argument("--json", action="store_true")
+    a = p.parse_args()
+    interval = max(a.interval, 10)  # be kind to slurmdbd
+    deadline = time.time() + a.timeout * 60 if a.timeout else None
+
+    current = list(a.jobids)  # latest attempt for each requested job
+    last, chains, not_found_since = {}, {}, {}
+    while True:
+        pending = False
+        for i, jid in enumerate(current):
+            try:
+                js = st.jobs([jid])
+            except RuntimeError as e:
+                say(f"sacct failed ({e}); retrying")
+                pending = True
+                continue
+            if not js:  # just submitted jobs can take a moment to appear
+                not_found_since.setdefault(jid, time.time())
+                if time.time() - not_found_since[jid] < 300:
+                    pending = True
+                continue
+            s = summary(js)
+            if last.get(jid) != s:
+                say(f"{jid}: {s}")
+                last[jid] = s
+            if st.status_code(js) == 2:
+                pending = True
+                continue
+            if a.no_follow or st.status_code(js) == 0:
+                continue
+            # failed: has tenacity resubmitted it?
+            retry = find_record(js, jid, key="retry_of")
+            if retry:
+                say(f"{jid} retried by tenacity as {retry['jobid']} ({'; '.join(retry.get('why', []))})")
+                chains.setdefault(a.jobids[i], [a.jobids[i]]).append(retry["jobid"])
+                current[i] = retry["jobid"]
+                pending = True
+                continue
+            rec = find_record(js, jid)
+            watcher = rec and rec.get("watcher_jobid")
+            if watcher:
+                try:
+                    wj = st.jobs([watcher])
+                except RuntimeError:
+                    wj = []
+                if wj and st.status_code(wj) == 2:
+                    pending = True  # watcher still deciding
+        if not pending:
+            break
+        if deadline and time.time() > deadline:
+            say("timeout reached; jobs still unfinished")
+            break
+        time.sleep(interval)
+
+    js = st.jobs(current)
+    text, details = st.report(js, a.tail)
+    code = st.status_code(js)
+    if a.json:
+        print(json.dumps({"status": code, "retries": chains, "jobs": js,
+                          "failures": details}, indent=1))
+    else:
+        for orig, chain in chains.items():
+            print(f"{orig}: retried as " + " → ".join(chain[1:]))
+        print(text or f"no such job(s): {' '.join(current)}")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
