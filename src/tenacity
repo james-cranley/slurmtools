@@ -35,10 +35,16 @@ def log(msg: str) -> None:
     print(f"[{time.strftime('%F %T')}] {msg}", flush=True)
 
 
-def wait_final(jobid, tries=10, pause=30):
-    """sacct can lag the scheduler slightly: retry until every task is final."""
+def wait_final(jobid, tries=60, pause=30):
+    """The afterany dependency means the job has already ended, but the
+    accounting database can lag behind the scheduler (or be briefly down):
+    keep asking sacct for up to 30 min (the watcher job has 40)."""
     for _ in range(tries):
-        js = st.jobs([jobid])
+        try:
+            js = st.jobs([jobid])
+        except RuntimeError as e:  # e.g. slurmdbd unreachable
+            log(f"sacct failed ({str(e).splitlines()[-1]}); retrying")
+            js = None
         if js and all(st.is_final(j["state"]) for j in js):
             return js
         time.sleep(pause)

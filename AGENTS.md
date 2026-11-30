@@ -15,7 +15,7 @@ Tools for submitting and monitoring SLURM jobs on CSD3 with minimal output. All 
 ## Reading the results
 
 - Exit status of `slurmstat`/`slurmwait`: 0 all completed · 1 some failed · 2 still pending/running · 3 not found.
-- A `slurmstat` line: `jobid name STATE [exit=X:Y] time used/limit (%) mem peak/requested (%) Ncpu`.
+- A `slurmstat` line: `jobid name STATE [exit=X:Y] time used/limit (%) mem peak/requested (%) Ncpu [Mgpu]` (not started yet: `req time mem` instead of usage).
 - Failures show the failing command(s) with the end of their stderr; usually no need to open logs.
 - Logs: `logs/<name>/` (`cmdN`, `cmdN.err`, `joblog.tsv`, SLURM `.o`/`.e`, `slurm.sh`, `commands.txt`).
 - History: `jobs.jsonl` in the submission directory (events `submit`, `final`, `retry`, `gave_up`) – read it to recover job IDs from earlier sessions instead of searching.

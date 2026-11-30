@@ -266,8 +266,8 @@ ACTIVE_STATES = {
     "COMPLETING", "REQUEUE_HOLD", "REQUEUE_FED", "SIGNALING", "STAGE_OUT",
 }
 _FIELDS = ("JobID", "JobIDRaw", "JobName", "State", "ExitCode", "Elapsed",
-           "Timelimit", "ReqMem", "MaxRSS", "AllocCPUS", "Reason", "StdOut",
-           "StdErr", "WorkDir", "Partition", "Account")
+           "Timelimit", "ReqMem", "MaxRSS", "AllocCPUS", "ReqCPUS", "ReqTRES",
+           "AllocTRES", "Reason", "StdOut", "StdErr", "WorkDir", "Partition", "Account")
 
 
 def is_final(state: str) -> bool:
@@ -294,7 +294,9 @@ def jobs(jobids) -> list:
         rss = [to_mb(x["MaxRSS"], "B") if x["MaxRSS"] and x["MaxRSS"][-1].isdigit()
                else to_mb(x["MaxRSS"]) for x in [r] + mine]
         rss = [x for x in rss if x]
-        cpus = int(r["AllocCPUS"] or 0)
+        # pending jobs have nothing allocated yet: fall back to what was requested
+        cpus = int(r["AllocCPUS"] or 0) or int(r["ReqCPUS"] or 0)
+        gpus = re.search(r"gres/gpu=(\d+)", r["AllocTRES"] or r["ReqTRES"] or "")
         req = to_mb(r["ReqMem"])
         if req is not None and r["ReqMem"].endswith("c"):  # older SLURM: per CPU
             req *= max(cpus, 1)
@@ -305,12 +307,38 @@ def jobs(jobids) -> list:
             "step_states": sorted({(x["State"].split() or [""])[0] for x in mine}),
             "elapsed_min": to_minutes(r["Elapsed"]), "limit_min": to_minutes(r["Timelimit"]),
             "req_mem_mb": req, "max_rss_mb": max(rss) if rss else None, "cpus": cpus,
+            "gpus": int(gpus.group(1)) if gpus else 0,
             "workdir": r["WorkDir"], "partition": r["Partition"], "account": r["Account"],
         }
         j["stdout"] = _expand_log(r["StdOut"], j, r["JobIDRaw"])
-        j["stderr"] = _expand_log(r["StdErr"], j, r["JobIDRaw"])
+        # no separate --error: stderr goes to the --output file
+        j["stderr"] = _expand_log(r["StdErr"], j, r["JobIDRaw"]) or j["stdout"]
         result.append(j)
+    _pending_info(result)
     return result
+
+
+def _pending_info(js) -> None:
+    """sacct doesn't know why a job is waiting: ask squeue (one call, only if
+    something is pending) for the reason and estimated start time."""
+    pending = [j for j in js if j["state"] == "PENDING"]
+    if not pending:
+        return
+    try:
+        out = run(["squeue", "-h", "-j", ",".join(sorted({j["master"] for j in pending})),
+                   "-o", "%i|%r|%S"], timeout=30)
+    except RuntimeError:
+        return  # job may have left the queue between the two calls
+    info = {}
+    for ln in out.splitlines():
+        jid, reason, start = (ln.split("|") + ["", ""])[:3]
+        info[jid.strip()] = (reason.strip(), start.strip())
+    for j in pending:
+        reason, start = info.get(j["jobid"], ("", ""))
+        if reason:
+            j["reason"] = reason
+        if start and start not in ("N/A", "Unknown"):
+            j["est_start"] = start
 
 
 
@@ -495,7 +523,7 @@ def submit_watcher(jobid, script, attempt, retry_args, ledger, logdir, workdir, 
            "--logdir", logdir, *retry_args]
     args = ["sbatch", "--parsable", f"--dependency=afterany:{jobid}",
             "-p", watcher_partition(), "-A", watcher_account,
-            "-N", "1", "-n", "1", "-c", "1", "--mem=1G", "-t", "00:15:00",
+            "-N", "1", "-n", "1", "-c", "1", "--mem=1G", "-t", "00:40:00",
             "-J", f"tenacity.{jobid}", "-o", os.path.join(logdir, f"tenacity.{jobid}.log"),
             "--mail-type=NONE", f"--chdir={workdir}", "--wrap", shlex.join(cmd)]
     return run(args).split(";")[0].strip()
@@ -600,7 +628,12 @@ def _pct(a, b):
 def describe(j) -> str:
     state = j["state"]
     if state == "PENDING" and j["reason"] not in ("", "None", None):
-        state += f" ({j['reason']})"
+        state += f" ({j['reason']}"
+        if j.get("est_start"):
+            day, _, hm = j["est_start"].partition("T")
+            today = datetime.date.today().isoformat()
+            state += ", est. start " + (hm[:5] if day == today else f"{day} {hm[:5]}")
+        state += ")"
     parts = [j["jobid"], j["name"], state]
     if is_final(j["state"]) and j["state"] != "COMPLETED":
         parts.append(f"exit={j['exit']}")
@@ -611,11 +644,18 @@ def describe(j) -> str:
     if j["max_rss_mb"] is not None and j["req_mem_mb"]:
         parts.append(f"mem {fmt_mb(j['max_rss_mb'])}/{fmt_mb(j['req_mem_mb'])}"
                      + _pct(j["max_rss_mb"], j["req_mem_mb"]))
-    parts.append(f"{j['cpus']}cpu")
+    elif not j["elapsed_min"]:  # not started: show the request instead
+        req = [fmt_minutes(j["limit_min"]) if j["limit_min"] else None,
+               fmt_mb(j["req_mem_mb"]) if j["req_mem_mb"] else None]
+        if any(req):
+            parts.append("req " + " ".join(x for x in req if x))
+    parts.append(f"{j['cpus']}cpu" + (f" {j['gpus']}gpu" if j["gpus"] else ""))
     return "  ".join(parts)
 
 
 def tail(path, n) -> list:
+    if not path:
+        return []
     try:
         with open(path, "rb") as fh:
             fh.seek(0, 2)

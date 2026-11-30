@@ -140,7 +140,7 @@ sbatcher myjob.sh --no-retry --quiet               # plain submission; prints on
 <details>
 <summary>click here</summary>
 
-The retry watcher. `sbatcher` and `slurmer --submit` queue it as a 1-CPU, 15-minute job on the partition `qjump` picks with `--dependency=afterany:<jobid>`, so it starts when the watched job ends and survives login-node reboots (unlike the earlier `screen`-based version). It:
+The retry watcher. `sbatcher` and `slurmer --submit` queue it as a 1-CPU, 40-minute job on the partition `qjump` picks with `--dependency=afterany:<jobid>`, so it starts when the watched job ends and survives login-node reboots (unlike the earlier `screen`-based version). It waits up to 30 minutes for the accounting database (sacct) to record the job as finished, since it can lag or be briefly down. It:
 
 1. reads the job's final state from `sacct` and records it in `jobs.jsonl`;
 2. on **TIMEOUT**, adds `--time-increment` hours (default 2), up to `--max-hours` (default 36) and the account's QOS limit;
