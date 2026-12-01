@@ -1,5 +1,10 @@
-#!/usr/bin/env python
-"""
+#!/bin/sh
+# Shell part: rerun this file with a Python >= 3.8 found by ./_python
+# (Python itself reads the next three lines as a string and ignores them).
+''':'
+exec "$(dirname "$(readlink -f "$0")")/_python" "$0" "$@"
+'''
+__doc__ = """
 slurmstat – compact status of SLURM jobs, for people and AI agents.
 
 One line per job (array jobs: a summary line plus the tasks that didn't

@@ -1,6 +1,6 @@
 # slurmtools – guide for AI agents
 
-Tools for submitting and monitoring SLURM jobs on CSD3 with minimal output. All are on PATH (`~/slurmtools/src`). Don't read the source; this page and `<tool> --help` are enough.
+Tools for submitting and monitoring SLURM jobs on CSD3 with minimal output. All are on PATH (`~/slurmtools/src`) and find their own Python ≥ 3.8 – no conda activation needed (if one can't be found, set `SLURMTOOLS_PYTHON`). Don't read the source; this page and `<tool> --help` are enough.
 
 ## Workflow
 
@@ -8,7 +8,9 @@ Tools for submitting and monitoring SLURM jobs on CSD3 with minimal output. All 
 2. Validate (seconds, writes nothing):
    `slurmer cmds.txt -J <name> -t <hours|H:MM> -c <cores> [--mem 20G] [--conda env] [--parallel|--array] --check`
 3. Submit (prints only the job ID; a tenacity watcher retries TIMEOUT/OOM automatically):
-   `slurmer ... --submit` (same arguments). For an existing batch script: `sbatcher script.sh`.
+   `slurmer ... --submit` (same arguments). For an existing batch script (e.g. an analysis's
+   `NNN_run.sh`): `sbatcher script.sh` instead of `sbatch` – it submits the script unchanged
+   (its `#SBATCH` log paths and resources apply) and still attaches the retry watcher.
 4. Wait without polling: run `slurmwait <jobid>` in the background; it exits when the job (and any retries) end and prints the summary.
 5. Inspect at any time: `slurmstat <jobid>` (`--json` for structured output).
 

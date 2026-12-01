@@ -1,5 +1,10 @@
-#!/usr/bin/env python
-"""
+#!/bin/sh
+# Shell part: rerun this file with a Python >= 3.8 found by ./_python
+# (Python itself reads the next three lines as a string and ignores them).
+''':'
+exec "$(dirname "$(readlink -f "$0")")/_python" "$0" "$@"
+'''
+__doc__ = """
 sbatcher – submit a SLURM batch script with automatic retries.
 
 Submits the script from the current directory, then queues a 1-CPU tenacity

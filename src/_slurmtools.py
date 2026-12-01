@@ -22,6 +22,11 @@ import re
 import shlex
 import subprocess
 import sys
+
+if sys.version_info < (3, 8):
+    sys.exit(f"slurmtools: needs Python >= 3.8, but {sys.executable} is "
+             f"{sys.version.split()[0]}; run the command directly (it finds a "
+             "suitable Python) or set SLURMTOOLS_PYTHON")
 import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))

@@ -23,7 +23,7 @@ chmod +x "$HOME/slurmtools/src"/*
 export PATH="$HOME/slurmtools/src:$PATH"   # add to ~/.bashrc for persistence
 ```
 
-The Python tools need Python ≥ 3.8 as `python` on your PATH (e.g. conda's base environment); reading the settings file needs Python ≥ 3.11.
+The Python tools need Python ≥ 3.8 (≥ 3.11 to read the settings file), but it doesn't have to be on your PATH or activated: each tool starts as a short shell script that runs `src/_python`, which picks the first suitable interpreter from `$SLURMTOOLS_PYTHON`, `python` / `python3` on PATH, the conda named in the `conda init` block of `~/.bashrc`, then `~/miniforge3`, `~/miniconda3` and `~/anaconda3`. So the tools also work in non-interactive shells that don't activate conda, such as Claude Code's, cron jobs and `ssh host command`. If none is found, set `SLURMTOOLS_PYTHON=/path/to/python`.
 
 ### Settings
 
@@ -133,6 +133,8 @@ sbatcher myjob.sh                                  # submit with default retry s
 sbatcher myjob.sh --max-retries 3 --time-increment 1
 sbatcher myjob.sh --no-retry --quiet               # plain submission; prints only the job ID
 ```
+
+`sbatcher` is a drop-in replacement for `sbatch script.sh`: it submits the script unchanged, so its own `#SBATCH` settings (log paths such as `-o logs/<analysis>.<step>.%j.out.txt`, time, memory, e-mail) all apply. It also creates the `-o` directory if it's missing, keeps a copy of the script there, and puts the watcher's `tenacity.<jobid>.log` beside it.
 
 </details>
 
