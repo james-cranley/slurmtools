@@ -26,8 +26,7 @@ exec "$(dirname "$(readlink -f "$0")")/_python" "$0" "$@"
 #     --fit       : set -t / --mem from earlier runs of this job name (./jobs.jsonl)
 #
 #   Settings (account stem, e-mail, partition lists): see _slurmtools.py.
-#   Precedence: flags > ~/.config/slurmtools.toml > env (SLURMER_ACCOUNT_BASE,
-#   MY_CAM_EMAIL) > built-in defaults.
+#   Precedence: flags > ~/.config/slurmtools.toml > built-in defaults.
 #
 #   Logs go to <logs>/<jobname>/: SLURM .o/.e files, one stdout/.err per command
 #   (cmdN, cmdN.err), joblog.tsv (exit code and runtime per command), copies of
@@ -133,8 +132,10 @@ def choose_partition(gpu_job: bool) -> str:
     try:
         return st.qjump_partition(gpu_job)
     except RuntimeError as e:
-        # Never emit '#SBATCH -p <garbage>' if qjump gives nothing usable
-        sys.exit(f"slurmer: {e}; pass -p NAME")
+        # never emit '#SBATCH -p <garbage>': use the default partition instead
+        part = st.fallback_partition(gpu_job)
+        sys.stderr.write(f"slurmer: warning: {e}; using {part} (pass -p NAME to choose)\n")
+        return part
 
 
 # ───────────────────────── checks ─────────────────────────
@@ -305,16 +306,19 @@ def main() -> None:
     if runs:
         s = st.suggest(runs, len(lines), mode)
         t_sug = f"{s['minutes'] // 60}:{s['minutes'] % 60:02d}"  # H:MM, as -t takes
-        mem_sug = st.fmt_mem_request(s["mem_mb"])
+        # memory: not for GPU jobs (tied to GPUs), nor if no run's peak is known
+        mem_sug = st.fmt_mem_request(s["mem_mb"]) if s["mem_mb"] and not gpu_job else None
         msg = (f"history: {s['runs']} completed run(s) of {a.J}, worst "
-               f"{st.fmt_minutes(s['worst_elapsed_min'])} and {st.fmt_mb(s['worst_rss_mb'])}")
+               f"{st.fmt_minutes(s['worst_elapsed_min'])}"
+               + (f" and {st.fmt_mb(s['worst_rss_mb'])}" if s["worst_rss_mb"] is not None
+                  else " (peak memory not yet in sacct)"))
         if a.fit:
             a.t = walltime(t_sug)
-            if not gpu_job:
+            if mem_sug:
                 a.mem = mem_sug
-            say(f"{msg}; using -t {a.t}" + ("" if gpu_job else f" --mem {a.mem}"))
+            say(f"{msg}; using -t {a.t}" + (f" --mem {a.mem}" if mem_sug else ""))
         else:
-            say(f"{msg}; suggest -t {t_sug}" + ("" if gpu_job else f" --mem {mem_sug}")
+            say(f"{msg}; suggest -t {t_sug}" + (f" --mem {mem_sug}" if mem_sug else "")
                 + " (or --fit)")
     elif a.fit:
         say(f"history: no completed runs of {a.J} in {ledger}; using -t {a.t}"
@@ -355,10 +359,13 @@ def main() -> None:
 
     # ---------------- submit or print ----------------------
     if a.submit:
-        jobid, watcher, ledger = st.submit_job(
-            shfile, watch=not a.no_retry,
-            record={"cmdfile": os.path.abspath(a.cmdfile), "n_commands": len(lines),
-                    "mode": mode, "slurmer": vars(a)})
+        try:
+            jobid, watcher, ledger = st.submit_job(
+                shfile, watch=not a.no_retry,
+                record={"cmdfile": os.path.abspath(a.cmdfile), "n_commands": len(lines),
+                        "mode": mode, "slurmer": vars(a)})
+        except RuntimeError as e:  # one line on stderr; nothing on stdout
+            sys.exit(f"slurmer: submission failed: {e}")
         print(jobid)
         say(f"submitted {shfile} as job {jobid}"
             + (f" (retry watcher {watcher})" if watcher else "")

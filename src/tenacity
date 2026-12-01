@@ -148,7 +148,7 @@ def main() -> int:
         fh.write(text)
 
     try:
-        new_id = st.sbatch(retry_script, workdir)
+        new_id = st.sbatch(retry_script, workdir, info["job_name"])
     except RuntimeError as e:
         log(f"resubmission failed: {e}")
         ledger("gave_up", why=f"sbatch failed: {e}")

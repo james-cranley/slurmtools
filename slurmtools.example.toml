@@ -1,6 +1,7 @@
 # slurmtools settings – copy to ~/.config/slurmtools.toml
-# These override the environment variables (SLURMER_ACCOUNT_BASE, MY_CAM_EMAIL);
-# command-line flags override both.
+# This file is the one place these are set; command-line flags override it.
+# Tip: keep it in a dotfiles repo and symlink it, e.g.
+#   ln -s ~/dotfiles/slurmtools.toml ~/.config/slurmtools.toml
 
 # Account stem: -CPU or -GPU is appended (e.g. TEICHLAB-SL2-CPU)
 # account_base = "TEICHLAB-SL2"

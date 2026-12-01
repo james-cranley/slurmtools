@@ -52,11 +52,14 @@ def main() -> None:
     info = st.parse_script(script)
     logdir = st.log_dir(info, os.path.abspath(info["chdir"] or os.getcwd()))
     os.makedirs(logdir, exist_ok=True)
-    if os.path.dirname(script) != logdir:
+    if not os.path.samefile(os.path.dirname(script), logdir):  # paths may differ by symlinks
         shutil.copy(script, logdir)
 
-    jobid, watcher, ledger = st.submit_job(script, watch=not a.no_retry,
-                                           retry_args=st.retry_argv(a))
+    try:
+        jobid, watcher, ledger = st.submit_job(script, watch=not a.no_retry,
+                                               retry_args=st.retry_argv(a))
+    except RuntimeError as e:  # one line on stderr; nothing on stdout
+        sys.exit(f"sbatcher: submission failed: {e}")
     print(jobid)
     if not a.quiet:
         sys.stderr.write(

@@ -27,19 +27,21 @@ The Python tools need Python ≥ 3.8 (≥ 3.11 to read the settings file), but i
 
 ### Settings
 
-Settings come from, highest priority first: command-line flags, then `~/.config/slurmtools.toml`, then environment variables, then built-in defaults. Copy [`slurmtools.example.toml`](slurmtools.example.toml) to `~/.config/slurmtools.toml` and edit it:
+All settings, notably your SLURM account and e-mail, live in one file, `~/.config/slurmtools.toml`; command-line flags (`-A`, `-p`, ...) override it for a single job. Copy [`slurmtools.example.toml`](slurmtools.example.toml) there and edit it. To keep it under version control, store it in your dotfiles repo and symlink it, e.g. `ln -s ~/dotfiles/slurmtools.toml ~/.config/slurmtools.toml`.
 
-| Setting | Environment variable | Default | Meaning |
-|---|---|---|---|
-| `account_base` | `SLURMER_ACCOUNT_BASE` | `TEICHMANN-SL3` (or `POLONIUS-TEICHMANN-SL3` if `mybalance` lists it) | Account stem; `-CPU` or `-GPU` is appended |
-| `email` | `MY_CAM_EMAIL` | none | Adds `--mail-type=ALL` e-mail notifications to `slurmer` scripts |
-| `cpu_partitions`, `gpu_partitions` | | `qjump`'s built-in lists | Partitions `qjump` chooses from |
-| `watcher_partition` | | `auto` (chosen by `qjump`) | Where `tenacity` watcher jobs run |
-| `watcher_account` | | the job's account, `-GPU` → `-CPU` | Account for watcher jobs |
-| `ledger` | | `true` | Write `jobs.jsonl` |
-| `headroom` | | `1.5` | `slurmer --fit` requests this × the worst earlier run |
+| Setting | Default | Meaning |
+|---|---|---|
+| `account_base` | `TEICHMANN-SL3` (or `POLONIUS-TEICHMANN-SL3` if `mybalance` lists it) | Account stem; `-CPU` or `-GPU` is appended |
+| `email` | none | Adds `--mail-type=ALL` e-mail notifications to `slurmer` scripts |
+| `cpu_partitions`, `gpu_partitions` | `qjump`'s built-in lists | Partitions `qjump` chooses from |
+| `watcher_partition` | `auto` (chosen by `qjump`) | Where `tenacity` watcher jobs run |
+| `watcher_account` | the job's account, `-GPU` → `-CPU` | Account for watcher jobs |
+| `ledger` | `true` | Write `jobs.jsonl` |
+| `headroom` | `1.5` | `slurmer --fit` requests this × the worst earlier run |
 
-Set `SLURMTOOLS_CONFIG` to read the settings file from elsewhere.
+Set `SLURMTOOLS_CONFIG` to read the settings file from elsewhere. Reading it needs Python ≥ 3.11, which the tools pick automatically when available. The environment variables older versions used (`SLURMER_ACCOUNT_BASE`, `MY_CAM_EMAIL`) are ignored, with a warning if set.
+
+`sbatcher` submits hand-written scripts unchanged, so it can't fill in the account or e-mail: put `#SBATCH -A <account_base>-CPU` (or `-GPU`) and `--mail-user=<email>` in the script, using the values from this file. SLURM's own default account may differ.
 
 ## Quick start
 
@@ -93,7 +95,7 @@ Generates SLURM batch scripts from a plain text file of commands, one per line. 
 * `-c <cores>`: required for CPU jobs. `-g <gpus>`: makes it a GPU job.
 * `-t <time>`: hours (`2`, `1.5`) or `H:MM[:SS]` (`0:30`).
 * `--mem <size>`: memory per node, e.g. `20G` (default: the partition's per-core allocation).
-* `-J <name>`: job name. `-A <account>`: account (default from settings). `-p <partition>`: default `auto` (via `qjump`).
+* `-J <name>`: job name. `-A <account>`: account (default from settings). `-p <partition>`: default `auto` (via `qjump`; if `qjump` fails, e.g. when SLURM is slow, the first of `cpu_partitions` / `gpu_partitions`, else `icelake-himem` / `ampere`, with a warning).
 * `--conda <env>`: activate a conda environment first.
 * `--no-mps`: GPU + `--parallel` jobs use CUDA MPS for multi-process GPU sharing unless this is given.
 

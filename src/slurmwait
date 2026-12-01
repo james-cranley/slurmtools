@@ -76,10 +76,16 @@ def main() -> int:
                 say(f"sacct failed ({e}); retrying")
                 pending = True
                 continue
-            if not js:  # just submitted jobs can take a moment to appear
+            if not js:  # sacct can lag a lot (hours on 30 Nov 2026)
                 not_found_since.setdefault(jid, time.time())
-                if time.time() - not_found_since[jid] < 300:
+                # a job we submitted (it's in ./jobs.jsonl) surely exists: wait
+                # up to an hour for the accounting to catch up; else 5 min
+                grace = 3600 if find_record([], jid) else 300
+                if time.time() - not_found_since[jid] < grace:
                     pending = True
+                elif last.get(jid) != "gone":
+                    say(f"{jid}: not found in sacct or scontrol; giving up on it")
+                    last[jid] = "gone"
                 continue
             s = summary(js)
             if last.get(jid) != s:

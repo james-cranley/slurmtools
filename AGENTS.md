@@ -32,4 +32,8 @@ Tools for submitting and monitoring SLURM jobs on CSD3 with minimal output. All 
   for many short commands (retries resume where they stopped).
 - Don't loop over `squeue`/`sacct`; use `slurmwait`.
 - `-c` is required for CPU jobs; `-g N` makes a GPU job. Account, e-mail and partitions come from `~/.config/slurmtools.toml`; pass `-A`/`-p` only to override.
+- Capture the job ID with `J=$(slurmer ... --submit)` (stdout is only the job ID; errors go to stderr
+  with a non-zero exit). If SLURM is slow and sbatch times out, the tools look the job up in squeue;
+  if they still can't tell, the error says "may or may not have been submitted": check
+  `squeue --me -n <name>` before resubmitting, never resubmit blindly.
 - Retries only happen for TIMEOUT and OUT_OF_MEMORY; a FAILED job needs its error fixed.

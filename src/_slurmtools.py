@@ -2,9 +2,10 @@
 _slurmtools.py – helpers shared by the slurmtools commands (not a command itself).
 
 Settings precedence (highest first):
-    command-line flags  >  ~/.config/slurmtools.toml  >  environment variables
-    (SLURMER_ACCOUNT_BASE, MY_CAM_EMAIL)  >  built-in defaults
-Set SLURMTOOLS_CONFIG to read the TOML from somewhere else.
+    command-line flags  >  ~/.config/slurmtools.toml  >  built-in defaults
+The TOML is the one place settings are kept (no environment-variable
+fallbacks, so nothing is defined twice). Set SLURMTOOLS_CONFIG to read it from
+somewhere else.
 
 The job ledger is a JSON-lines file, jobs.jsonl, in the directory a job was
 submitted from (its SLURM working directory). Each line is one event:
@@ -46,7 +47,8 @@ DEFAULTS = {
     "ledger": True,  # write jobs.jsonl
     "headroom": 1.5,  # slurmer --fit: request this × the worst earlier run
 }
-ENV_VARS = {"account_base": "SLURMER_ACCOUNT_BASE", "email": "MY_CAM_EMAIL"}
+# Environment variables older versions read; now ignored (settings live in the TOML)
+OLD_ENV_VARS = {"SLURMER_ACCOUNT_BASE": "account_base", "MY_CAM_EMAIL": "email"}
 _config = None
 
 
@@ -55,14 +57,14 @@ def warn(msg: str) -> None:
 
 
 def config() -> dict:
-    """Merged settings: TOML overrides environment, which overrides defaults."""
+    """Merged settings: the TOML over the built-in defaults."""
     global _config
     if _config is not None:
         return _config
     cfg = dict(DEFAULTS)
-    for key, var in ENV_VARS.items():
+    for var, key in OLD_ENV_VARS.items():
         if os.environ.get(var):
-            cfg[key] = os.environ[var]
+            warn(f"${var} is ignored; set {key} in {CONFIG_PATH} instead")
     if os.path.isfile(CONFIG_PATH):
         try:
             import tomllib  # Python ≥ 3.11
@@ -98,15 +100,75 @@ def run(args, timeout=60, cwd=None) -> str:
     return p.stdout.rstrip("\n")
 
 
-def sbatch(script: str, cwd: str) -> str:
-    """Submit *script* from *cwd*; return the job ID."""
-    return run(["sbatch", "--parsable", script], cwd=cwd).split(";")[0].strip()
+def sbatch(script: str, cwd: str, name: str = None, timeout: int = 300) -> str:
+    """Submit *script* (absolute path) from *cwd*; return the job ID."""
+    return submit(["sbatch", "--parsable", script], cwd, script, name, timeout)
+
+
+def submit(args, cwd=None, script=None, name=None, timeout=300) -> str:
+    """Run an `sbatch --parsable ...` command; return the job ID.
+
+    A slow controller can make sbatch time out after SLURM has accepted the job,
+    so on a timeout look for it in squeue (same script and name, submitted from
+    now on) rather than guess. Resubmitting could start it twice, so if it
+    can't be found, raise an error saying the outcome is unknown."""
+    started = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 5))
+    try:
+        return run(args, cwd=cwd, timeout=timeout).split(";")[0].strip()
+    except RuntimeError as e:
+        if "timed out" not in str(e):
+            raise
+    for _ in range(2):  # squeue can be as slow as sbatch was
+        jobid = _find_submitted(script, name, started)
+        if jobid:
+            warn(f"sbatch timed out, but SLURM accepted the job: {jobid}")
+            return jobid
+    raise RuntimeError(
+        f"sbatch timed out after {timeout}s and the job is not in squeue (yet); it may or "
+        f"may not have been submitted. Check later with: squeue --me -n {name or '<name>'} "
+        "-o '%i %o %V', then resubmit only if it isn't there")
+
+
+def _find_submitted(script, name, since) -> str:
+    """Job ID of *script* (if given) named *name* (if given) submitted at or
+    after *since*, from squeue; None if there's none or squeue fails."""
+    cmd = ["squeue", "--me", "-h", "-o", "%i|%o|%V"] + (["-n", name] if name else [])
+    try:
+        out = run(cmd, timeout=150)
+    except RuntimeError:
+        return None
+    ids = [ln.split("|")[0].split("_")[0] for ln in out.splitlines()
+           if ln.count("|") == 2 and ln.split("|")[2] >= since
+           and (script is None or ln.split("|")[1] == script)]
+    return max(ids, key=int) if ids else None
 
 
 # ───────────────────────── partitions, accounts & limits ─────────────────────────
+_QJUMP = {}  # gpu flag -> partition or RuntimeError, so one run asks qjump once
+FALLBACK_PARTITION = {False: "icelake-himem", True: "ampere"}
+
+
+def fallback_partition(gpu: bool = False) -> str:
+    """Partition to use when qjump can't answer (e.g. SLURM is slow): the first
+    of the configured cpu_partitions / gpu_partitions, else a CSD3 default."""
+    parts = config()["gpu_partitions" if gpu else "cpu_partitions"]
+    return parts[0] if parts else FALLBACK_PARTITION[gpu]
+
+
 def qjump_partition(gpu: bool = False) -> str:
     """Partition with the shortest expected queue, from qjump (honouring the
     cpu_partitions / gpu_partitions settings). RuntimeError if none."""
+    if gpu not in _QJUMP:
+        try:
+            _QJUMP[gpu] = _qjump(gpu)
+        except RuntimeError as e:
+            _QJUMP[gpu] = e
+    if isinstance(_QJUMP[gpu], RuntimeError):
+        raise _QJUMP[gpu]
+    return _QJUMP[gpu]
+
+
+def _qjump(gpu: bool) -> str:
     qjump = os.path.join(HERE, "qjump")
     cmd = [qjump] + (["--device", "gpu"] if gpu else [])
     parts = config()["gpu_partitions" if gpu else "cpu_partitions"]
@@ -319,32 +381,114 @@ def jobs(jobids) -> list:
         # no separate --error: stderr goes to the --output file
         j["stderr"] = _expand_log(r["StdErr"], j, r["JobIDRaw"]) or j["stdout"]
         result.append(j)
-    _pending_info(result)
+    # jobs sacct doesn't know yet (its database can lag by hours): ask scontrol
+    known = {j["master"] for j in result} | {j["jobid"] for j in result}
+    for jid in jobids:
+        if str(jid) not in known:
+            result += _scontrol_jobs(str(jid))
+    _queue_check(result)
     return result
 
 
-def _pending_info(js) -> None:
-    """sacct doesn't know why a job is waiting: ask squeue (one call, only if
-    something is pending) for the reason and estimated start time."""
-    pending = [j for j in js if j["state"] == "PENDING"]
-    if not pending:
+def _scontrol_jobs(jobid) -> list:
+    """Job dicts (as from sacct) built from `scontrol show job`, which knows
+    queued jobs and finished ones for MinJobAge (15 min on CSD3). [] if unknown."""
+    try:
+        out = run(["scontrol", "show", "job", "-o", jobid], timeout=30)
+    except RuntimeError:
+        return []
+    js = []
+    for ln in out.splitlines():
+        kv = dict(re.findall(r"(\w+)=(\S*)", ln))
+        if not kv.get("JobId"):
+            continue
+        master = kv.get("ArrayJobId") or kv["JobId"]
+        task = kv.get("ArrayTaskId") or None
+        if task and not task.isdigit():
+            task = None  # pending group such as 4-10%2: show like sacct does
+            jid = f"{master}_[{kv['ArrayTaskId']}]"
+        else:
+            jid = f"{master}_{task}" if task else kv["JobId"]
+        mem = kv.get("MinMemoryNode") or kv.get("MinMemoryCPU")
+        req = to_mb(mem) if mem else None
+        if req and "MinMemoryCPU" in kv and not kv.get("MinMemoryNode"):
+            req *= int(kv.get("NumCPUs") or 1)
+        gpus = re.search(r"gres/gpu=(\d+)", kv.get("TRES", "") or kv.get("ReqTRES", ""))
+        state = kv.get("JobState", "UNKNOWN")
+        j = {
+            "jobid": jid, "master": master, "task": task, "name": kv.get("JobName", ""),
+            "state": state, "exit": kv.get("ExitCode", ""), "reason": kv.get("Reason", ""),
+            "step_states": [],
+            "elapsed_min": to_minutes(kv.get("RunTime")) if state != "PENDING" else None,
+            "limit_min": to_minutes(kv.get("TimeLimit")), "req_mem_mb": req,
+            "max_rss_mb": None, "cpus": int(kv.get("NumCPUs") or 0),
+            "gpus": int(gpus.group(1)) if gpus else 0, "workdir": kv.get("WorkDir"),
+            "partition": kv.get("Partition"), "account": kv.get("Account"),
+            "stdout": kv.get("StdOut") or None, "source": "scontrol",
+        }
+        j["stderr"] = kv.get("StdErr") or j["stdout"]
+        if state == "PENDING" and kv.get("StartTime") not in (None, "", "Unknown", "None"):
+            j["est_start"] = kv["StartTime"]
+        js.append(j)
+    return js
+
+
+def _queue_check(js) -> None:
+    """sacct lags the scheduler (and was stale for hours on 30 Nov - 1 Dec 2026),
+    and doesn't know why a job is waiting. For jobs sacct calls PENDING/RUNNING,
+    ask squeue once: if the job is queued, add its reason and estimated start;
+    if it has left the queue, take its final state from scontrol (kept for
+    MinJobAge, 15 min on CSD3), else mark it as stale."""
+    active = [j for j in js if not is_final(j["state"]) and j.get("source") != "scontrol"]
+    if not active:
         return
     try:
-        out = run(["squeue", "-h", "-j", ",".join(sorted({j["master"] for j in pending})),
-                   "-o", "%i|%r|%S"], timeout=30)
-    except RuntimeError:
-        return  # job may have left the queue between the two calls
-    info = {}
+        out = run(["squeue", "-h", "-j", ",".join(sorted({j["master"] for j in active})),
+                   "-o", "%i|%T|%r|%S"], timeout=30)
+    except RuntimeError as e:
+        if "Invalid job id" not in str(e):
+            return  # squeue itself failed: keep what sacct said
+        out = ""   # none of them is in the queue any more
+    queued = {}
     for ln in out.splitlines():
-        jid, reason, start = (ln.split("|") + ["", ""])[:3]
-        info[jid.strip()] = (reason.strip(), start.strip())
-    for j in pending:
-        reason, start = info.get(j["jobid"], ("", ""))
-        if reason:
-            j["reason"] = reason
-        if start and start not in ("N/A", "Unknown"):
-            j["est_start"] = start
+        jid, state, reason, start = (ln.split("|") + ["", "", ""])[:4]
+        queued[jid.strip()] = (state.strip(), reason.strip(), start.strip())
+    in_queue_masters = {q.split("_")[0] for q in queued}
+    for j in active:
+        if j["jobid"] in queued:
+            state, reason, start = queued[j["jobid"]]
+            if j["state"] == "PENDING":
+                if reason:
+                    j["reason"] = reason
+                if start and start not in ("N/A", "Unknown"):
+                    j["est_start"] = start
+            if state and state != j["state"]:
+                j["state"] = state  # e.g. sacct still says PENDING but it's RUNNING
+            continue
+        if j["master"] in in_queue_masters and not j["task"]:
+            continue  # array whose tasks are listed individually
+        if not _from_scontrol(j):
+            j["stale"] = True
+            j["reason"] = "not in queue; sacct not updated yet"
 
+
+def _from_scontrol(j) -> bool:
+    """Fill a job's final state from `scontrol show job` (sacct is stale)."""
+    try:
+        out = run(["scontrol", "show", "job", "-o", j["jobid"]], timeout=30)
+    except RuntimeError:
+        return False
+    kv = dict(re.findall(r"(\w+)=(\S*)", out.splitlines()[0] if out else ""))
+    state = kv.get("JobState", "")
+    if not state or not is_final(state):
+        return False
+    j.update(state=state, exit=kv.get("ExitCode", j["exit"]), source="scontrol",
+             reason=kv.get("Reason", j["reason"]))
+    if kv.get("RunTime"):
+        j["elapsed_min"] = to_minutes(kv["RunTime"])
+    if kv.get("TimeLimit"):
+        j["limit_min"] = to_minutes(kv["TimeLimit"]) or j["limit_min"]
+    return True
 
 
 def _expand_log(pattern, j, rawid):
@@ -531,7 +675,7 @@ def submit_watcher(jobid, script, attempt, retry_args, ledger, logdir, workdir, 
             "-N", "1", "-n", "1", "-c", "1", "--mem=1G", "-t", "00:40:00",
             "-J", f"tenacity.{jobid}", "-o", os.path.join(logdir, f"tenacity.{jobid}.log"),
             "--mail-type=NONE", f"--chdir={workdir}", "--wrap", shlex.join(cmd)]
-    return run(args).split(";")[0].strip()
+    return submit(args, name=f"tenacity.{jobid}")
 
 
 def submit_job(script, watch=True, retry_args=(), record=None):
@@ -543,7 +687,7 @@ def submit_job(script, watch=True, retry_args=(), record=None):
     logdir = log_dir(info, workdir)
     os.makedirs(logdir, exist_ok=True)  # SLURM won't create it
     ledger = ledger_file(workdir)
-    jobid = sbatch(script, os.getcwd())
+    jobid = sbatch(script, os.getcwd(), info["job_name"])
     watcher = None
     if watch:
         try:
@@ -568,7 +712,8 @@ def usage(js) -> dict:
     if not done:
         return {}
     return {"elapsed_min": round(max(j["elapsed_min"] for j in done), 2),
-            "max_rss_mb": round(max(j["max_rss_mb"] or 0 for j in done), 1),
+            "max_rss_mb": (round(max(j["max_rss_mb"] for j in done), 1)
+                           if all(j["max_rss_mb"] is not None for j in done) else None),
             "cpus": max(j["cpus"] for j in done), "completed_tasks": len(done)}
 
 
@@ -587,7 +732,8 @@ def history(name, ledger, max_jobs=10) -> list:
         js = jobs(list(origin))
     except RuntimeError:
         return []
-    return [{"elapsed_min": j["elapsed_min"], "max_rss_mb": j["max_rss_mb"] or 0,
+    # max_rss_mb stays None when unknown (e.g. taken from scontrol while sacct lags)
+    return [{"elapsed_min": j["elapsed_min"], "max_rss_mb": j["max_rss_mb"],
              "n_commands": origin[j["master"]].get("n_commands"),
              "mode": origin[j["master"]].get("mode")}
             for j in js if j["state"] == "COMPLETED" and j["elapsed_min"] is not None
@@ -604,10 +750,11 @@ def suggest(runs, n_commands=None, mode=None) -> dict:
     else:
         t = max(r["elapsed_min"] for r in runs)
     minutes = max(10, math.ceil(t * h / 5) * 5)  # ≥ 10 min, in 5-min steps
-    mem = max(1024, math.ceil(max(r["max_rss_mb"] for r in runs) * h / 256) * 256)
+    rss = [r["max_rss_mb"] for r in runs if r["max_rss_mb"] is not None]
+    mem = max(1024, math.ceil(max(rss) * h / 256) * 256) if rss else None
     return {"minutes": minutes, "mem_mb": mem, "runs": len(runs),
             "worst_elapsed_min": max(r["elapsed_min"] for r in runs),
-            "worst_rss_mb": max(r["max_rss_mb"] for r in runs)}
+            "worst_rss_mb": max(rss) if rss else None}
 
 
 def fmt_mem_request(mb) -> str:
@@ -632,7 +779,9 @@ def _pct(a, b):
 
 def describe(j) -> str:
     state = j["state"]
-    if state == "PENDING" and j["reason"] not in ("", "None", None):
+    if j.get("stale"):
+        state += f" ({j['reason']})"
+    elif state == "PENDING" and j["reason"] not in ("", "None", None):
         state += f" ({j['reason']}"
         if j.get("est_start"):
             day, _, hm = j["est_start"].partition("T")
